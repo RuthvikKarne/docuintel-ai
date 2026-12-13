@@ -10,5 +10,25 @@ services:
       DOCUINTEL_OCR_ENABLED: "true"
     volumes:
       - docuintel_data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  worker:
+    build: .
+    command: ["python", "-m", "app.worker"]
+    environment:
+      DOCUINTEL_DATA_DIR: /app/data
+      DOCUINTEL_DATABASE_URL: sqlite:////app/data/docuintel.db
+      DOCUINTEL_WORKER_POLL_SECONDS: 1
+      DOCUINTEL_OCR_ENABLED: "true"
+    volumes:
+      - docuintel_data:/app/data
+    depends_on:
+      docuintel:
+        condition: service_healthy
+
 volumes:
   docuintel_data:

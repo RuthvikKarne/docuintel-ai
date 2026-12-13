@@ -11,8 +11,8 @@ The checksum is unique within an organization. Files are addressed by generated 
 
 ## Data and transactions
 
-Each upload persists the file before its metadata row, then records a queued row and schedules processing. A production implementation should coordinate object writes and row creation with cleanup/compensation, use a durable outbox or queue transaction, and add migrations. Duplicate checks are organization-scoped and backed by a unique constraint.
+Each upload writes a UUID-named private file and commits the document and its queued job together. If the database write fails, the just-written file is removed. A separate process polls the job table, claims one ready job with a conditional update, and leases it for 15 minutes. Transient failures are retried up to three total attempts with exponential delays. If a worker dies, another poller can reclaim the job after lease expiry. Admin/reviewer users can manually retry a permanently failed job. Duplicate checks are organization-scoped and backed by a unique constraint.
 
 ## Known limitations
 
-Registration creates an organization and its initial administrator. Login returns a signed, 12-hour bearer token. Each document API query scopes by the active user’s organization; organization and reviewer headers do not affect that scope. Administrators may create reviewer users within their own organization. The demo still has no registration throttling, token revocation UI, durable queue, immutable audit table, or deployed service. Do not expose it to untrusted users.
+Registration creates an organization and its initial administrator. Login returns a signed, 12-hour bearer token. Each document API query scopes by the active user’s organization; organization and reviewer headers do not affect that scope. Administrators may create reviewer users within their own organization. The demo still has no registration throttling, token revocation UI, immutable audit table, or deployed service. Do not expose it to untrusted users.

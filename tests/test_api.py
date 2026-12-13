@@ -3,7 +3,9 @@ import uuid
 import fitz
 from fastapi.testclient import TestClient
 
+from app.db import SessionLocal
 from app.main import app
+from app.models import ProcessingJob
 
 
 def pdf_bytes():
@@ -38,6 +40,8 @@ def test_authentication_tenant_isolation_duplicate_upload_and_review():
         response = client.post("/api/v1/documents", headers=owner_headers, files={"files": ("invoice.pdf", payload, "application/pdf")})
         assert response.status_code == 202
         doc_id = response.json()[0]["id"]
+        job = client.get(f"/api/v1/documents/{doc_id}/job", headers=owner_headers)
+        assert job.status_code == 200 and job.json()["status"] == "queued"
         duplicate = client.post("/api/v1/documents", headers=owner_headers, files={"files": ("same.pdf", payload, "application/pdf")})
         assert duplicate.json()[0]["id"] == doc_id
 
@@ -46,11 +50,19 @@ def test_authentication_tenant_isolation_duplicate_upload_and_review():
         assert client.get("/api/v1/documents", headers=attacker_headers).json() == []
         assert client.get(f"/api/v1/documents/{doc_id}", headers=attacker_headers).status_code == 404
         assert client.get(f"/api/v1/documents/{doc_id}/file", headers=attacker_headers).status_code == 404
+        assert client.get(f"/api/v1/documents/{doc_id}/job", headers=attacker_headers).status_code == 404
 
         review = client.post(f"/api/v1/documents/{doc_id}/review", headers={**owner_headers, "X-Reviewer": "forged@example.test"}, json={"action": "approve"})
         assert review.status_code == 200
         assert review.json()["status"] == "approved"
         assert review.json()["reviewer"] == owner_email
+
+        with SessionLocal() as db:
+            row = db.query(ProcessingJob).filter_by(document_id=doc_id).one()
+            row.status = "failed"
+            db.commit()
+        retried = client.post(f"/api/v1/documents/{doc_id}/retry", headers=owner_headers)
+        assert retried.status_code == 202 and retried.json()["status"] == "queued"
 
 
 def test_login_and_admin_managed_reviewer_account():

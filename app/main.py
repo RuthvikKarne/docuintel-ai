@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import uuid
 
-from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
@@ -14,10 +14,10 @@ from sqlalchemy.orm import Session
 
 from app.auth import create_access_token, get_current_user, hash_password, require_roles, verify_password, TOKEN_LIFETIME_SECONDS
 from app.config import get_settings
-from app.db import Base, SessionLocal, engine, get_db
-from app.models import Document, Organization, User
-from app.processing import classify, extract_image, extract_invoice, extract_pdf, validate_invoice
-from app.schemas import CreateUserRequest, DocumentOut, LoginRequest, RegisterRequest, TokenOut, UserOut
+from app.db import Base, engine, get_db
+from app.models import Document, Organization, ProcessingJob, User
+from app.processing import validate_invoice
+from app.schemas import CreateUserRequest, DocumentOut, LoginRequest, ProcessingJobOut, RegisterRequest, TokenOut, UserOut
 
 ALLOWED = {"application/pdf": ".pdf", "image/jpeg": ".jpg", "image/png": ".png"}
 
@@ -45,49 +45,6 @@ def _as_out(doc: Document) -> dict:
     }
 
 
-def _process(document_id: str) -> None:
-    db = SessionLocal()
-    try:
-        doc = db.get(Document, document_id)
-        if not doc or doc.status != "queued":
-            return
-        doc.status = "processing"
-        db.commit()
-        if doc.media_type == "application/pdf":
-            text, pages = extract_pdf(doc.storage_path)
-        else:
-            text, pages = extract_image(doc.storage_path)
-        kind = classify(text)
-        data = extract_invoice(text) if kind == "invoice" else {}
-        existing = set()
-        if data.get("invoice_number"):
-            for row in db.scalars(select(Document).where(Document.organization_id == doc.organization_id, Document.id != doc.id, Document.document_type == "invoice")):
-                if row.extracted_data:
-                    try:
-                        number = json.loads(row.extracted_data).get("invoice_number")
-                        if number:
-                            existing.add(number)
-                    except json.JSONDecodeError:
-                        pass
-        issues = validate_invoice(data, existing) if kind == "invoice" else []
-        doc.document_type = kind
-        doc.extracted_data = json.dumps(data)
-        doc.validation_issues = json.dumps(issues)
-        doc.extracted_text = text
-        doc.page_count = pages
-        doc.status = "validation_required" if kind == "unknown" or issues else "under_review"
-        doc.error = None
-        db.commit()
-    except Exception as exc:
-        db.rollback()
-        doc = db.get(Document, document_id)
-        if doc:
-            doc.status, doc.error = "failed", str(exc)[:1000]
-            db.commit()
-    finally:
-        db.close()
-
-
 @app.get("/", include_in_schema=False)
 def index():
     return FileResponse(Path(__file__).parent / "static" / "index.html")
@@ -104,6 +61,19 @@ def _user_out(user: User, organization: Organization) -> dict:
 
 def _token_out(user: User, organization: Organization) -> dict:
     return {"access_token": create_access_token(user.id), "token_type": "bearer", "expires_in": TOKEN_LIFETIME_SECONDS, "user": _user_out(user, organization)}
+
+
+def _job_out(job: ProcessingJob) -> dict:
+    return {
+        "id": job.id,
+        "document_id": job.document_id,
+        "status": job.status,
+        "attempt_count": job.attempt_count,
+        "max_attempts": job.max_attempts,
+        "last_error": job.last_error,
+        "created_at": job.created_at.isoformat(),
+        "updated_at": job.updated_at.isoformat(),
+    }
 
 
 @app.post("/api/v1/auth/register", response_model=TokenOut, status_code=201)
@@ -159,7 +129,7 @@ def create_user(payload: CreateUserRequest, current_user: User = Depends(require
 
 
 @app.post("/api/v1/documents", response_model=list[DocumentOut], status_code=202)
-async def upload_documents(background: BackgroundTasks, files: list[UploadFile] = File(...), current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+async def upload_documents(files: list[UploadFile] = File(...), current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     if len(files) > 20:
         raise HTTPException(400, "Upload at most 20 files at once.")
     result = []
@@ -178,15 +148,49 @@ async def upload_documents(background: BackgroundTasks, files: list[UploadFile] 
             result.append(_as_out(duplicate))
             continue
         document_id = str(uuid.uuid4())
-        path = get_settings().upload_dir / f"{document_id}{expected[suffix][1] and suffix}"
+        path = get_settings().upload_dir / f"{document_id}{suffix}"
         path.write_bytes(payload)
         doc = Document(id=document_id, organization_id=current_user.organization_id, filename=Path(upload.filename or "document").name[:255], media_type=media, checksum=checksum, storage_path=str(path), status="queued")
-        db.add(doc)
-        db.commit()
+        job = ProcessingJob(id=str(uuid.uuid4()), document_id=document_id, status="queued")
+        db.add_all([doc, job])
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+            path.unlink(missing_ok=True)
+            raise
         db.refresh(doc)
         result.append(_as_out(doc))
-        background.add_task(_process, document_id)
     return result
+
+
+@app.get("/api/v1/documents/{document_id}/job", response_model=ProcessingJobOut)
+def get_document_job(document_id: str, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    document = db.scalar(select(Document).where(Document.id == document_id, Document.organization_id == current_user.organization_id))
+    if not document:
+        raise HTTPException(404, "Document not found.")
+    job = db.scalar(select(ProcessingJob).where(ProcessingJob.document_id == document_id))
+    if not job:
+        raise HTTPException(404, "No processing job exists for this document.")
+    return _job_out(job)
+
+
+@app.post("/api/v1/documents/{document_id}/retry", response_model=ProcessingJobOut, status_code=202)
+def retry_document(document_id: str, current_user: User = Depends(require_roles("admin", "reviewer")), db: Session = Depends(get_db)):
+    document = db.scalar(select(Document).where(Document.id == document_id, Document.organization_id == current_user.organization_id))
+    if not document:
+        raise HTTPException(404, "Document not found.")
+    job = db.scalar(select(ProcessingJob).where(ProcessingJob.document_id == document_id))
+    if not job:
+        raise HTTPException(404, "No processing job exists for this document.")
+    if job.status != "failed":
+        raise HTTPException(409, "Only failed processing jobs can be retried.")
+    job.status, job.attempt_count, job.last_error, job.lease_expires_at = "queued", 0, None, None
+    job.available_at = datetime.now(timezone.utc)
+    document.status, document.error = "queued", None
+    db.commit()
+    db.refresh(job)
+    return _job_out(job)
 
 
 @app.get("/api/v1/documents", response_model=list[DocumentOut])

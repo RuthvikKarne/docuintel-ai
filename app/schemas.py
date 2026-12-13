@@ -56,6 +56,17 @@ class TokenOut(BaseModel):
     user: UserOut
 
 
+class ProcessingJobOut(BaseModel):
+    id: str
+    document_id: str
+    status: str
+    attempt_count: int
+    max_attempts: int
+    last_error: str | None
+    created_at: str
+    updated_at: str
+
+
 class InvoiceFields(BaseModel):
     invoice_number: str | None = None
     invoice_date: str | None = None
