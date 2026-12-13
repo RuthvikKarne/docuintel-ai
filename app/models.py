@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
-from sqlalchemy import DateTime, Index, Integer, String, Text, UniqueConstraint
+from decimal import Decimal
+from sqlalchemy import DateTime, Index, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -70,3 +71,73 @@ class ProcessingJob(Base):
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class PurchaseOrder(Base):
+    __tablename__ = "purchase_orders"
+    __table_args__ = (UniqueConstraint("organization_id", "order_number", name="uq_po_org_number"), Index("ix_po_org_supplier", "organization_id", "supplier_name"))
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    organization_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    order_number: Mapped[str] = mapped_column(String(100), nullable=False)
+    supplier_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    order_date: Mapped[str | None] = mapped_column(String(20))
+    tax_total: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False, default=0)
+    other_charges: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False, default=0)
+    source_document_id: Mapped[str | None] = mapped_column(String(36), index=True)
+    created_by_user_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class PurchaseOrderLineItem(Base):
+    __tablename__ = "purchase_order_line_items"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    purchase_order_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    line_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    sku: Mapped[str | None] = mapped_column(String(100))
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    unit_price: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    tax_amount: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False, default=0)
+
+
+class DeliveryReceipt(Base):
+    __tablename__ = "delivery_receipts"
+    __table_args__ = (UniqueConstraint("organization_id", "receipt_number", name="uq_receipt_org_number"), Index("ix_receipt_org_po", "organization_id", "po_reference"))
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    organization_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    receipt_number: Mapped[str] = mapped_column(String(100), nullable=False)
+    po_reference: Mapped[str] = mapped_column(String(100), nullable=False)
+    supplier_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    delivery_date: Mapped[str | None] = mapped_column(String(20))
+    source_document_id: Mapped[str | None] = mapped_column(String(36), index=True)
+    created_by_user_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class DeliveryReceiptLineItem(Base):
+    __tablename__ = "delivery_receipt_line_items"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    delivery_receipt_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    line_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    sku: Mapped[str | None] = mapped_column(String(100))
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+
+
+class ReconciliationRun(Base):
+    __tablename__ = "reconciliation_runs"
+    __table_args__ = (Index("ix_reconciliation_org_created", "organization_id", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    organization_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    invoice_document_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    purchase_order_id: Mapped[str | None] = mapped_column(String(36), index=True)
+    delivery_receipt_id: Mapped[str | None] = mapped_column(String(36), index=True)
+    created_by_user_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    report_json: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

@@ -1,3 +1,4 @@
+import json
 import uuid
 
 import fitz
@@ -5,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from app.db import SessionLocal
 from app.main import app
-from app.models import ProcessingJob
+from app.models import Document, ProcessingJob
 
 
 def pdf_bytes():
@@ -60,6 +61,7 @@ def test_authentication_tenant_isolation_duplicate_upload_and_review():
         with SessionLocal() as db:
             row = db.query(ProcessingJob).filter_by(document_id=doc_id).one()
             row.status = "failed"
+            db.query(Document).filter_by(id=doc_id).one().status = "failed"
             db.commit()
         retried = client.post(f"/api/v1/documents/{doc_id}/retry", headers=owner_headers)
         assert retried.status_code == 202 and retried.json()["status"] == "queued"
@@ -101,3 +103,44 @@ def test_registration_password_policy_and_file_validation():
             assert big.status_code == 413
         finally:
             settings.max_upload_bytes = old
+
+
+def test_three_way_reconciliation_api_and_tenant_scope():
+    with TestClient(app) as client:
+        owner, headers, _ = register(client, "Reconciliation workspace")
+        _, other_headers, _ = register(client, "Separate workspace")
+        invoice_id = str(uuid.uuid4())
+        invoice_data = {
+            "invoice_number": "INV-500", "supplier_name": "Acme", "purchase_order_reference": "PO-500",
+            "currency": "USD", "subtotal": "20.00", "tax_amount": "0.00", "total_amount": "20.00",
+            "line_items": [{"sku": "W-1", "description": "Washer", "quantity": "2", "unit_price": "10.00", "line_total": "20.00"}],
+        }
+        with SessionLocal() as db:
+            db.add(Document(
+                id=invoice_id, organization_id=owner["organization_id"], filename="invoice.pdf",
+                media_type="application/pdf", checksum=uuid.uuid4().hex, storage_path="missing.pdf",
+                status="under_review", document_type="invoice", extracted_data=json.dumps(invoice_data),
+            ))
+            db.commit()
+
+        po_response = client.post("/api/v1/purchase-orders", headers=headers, json={
+            "order_number": "PO-500", "supplier_name": "Acme", "currency": "USD", "tax_total": "0",
+            "line_items": [{"sku": "W-1", "description": "Washer", "quantity": "2", "unit_price": "10.00"}],
+        })
+        assert po_response.status_code == 201, po_response.text
+        po = po_response.json()
+        receipt_response = client.post("/api/v1/delivery-receipts", headers=headers, json={
+            "receipt_number": "GR-500", "po_reference": "PO-500", "supplier_name": "Acme",
+            "line_items": [{"sku": "W-1", "description": "Washer", "quantity": "2"}],
+        })
+        assert receipt_response.status_code == 201, receipt_response.text
+
+        run_response = client.post("/api/v1/reconciliation", headers=headers, json={"invoice_document_id": invoice_id})
+        assert run_response.status_code == 201, run_response.text
+        run = run_response.json()
+        assert run["purchase_order_id"] == po["id"]
+        assert run["report"]["severity"] == "none"
+        assert run["report"]["payment_authorized"] is False
+        assert client.get(f"/api/v1/reconciliation/{run['id']}", headers=headers).json()["report"] == run["report"]
+        assert client.get(f"/api/v1/reconciliation/{run['id']}", headers=other_headers).status_code == 404
+        assert len(client.get("/api/v1/purchase-orders", headers=other_headers).json()) == 0

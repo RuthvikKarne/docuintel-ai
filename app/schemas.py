@@ -1,5 +1,6 @@
 from decimal import Decimal
 import re
+from decimal import Decimal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
@@ -65,6 +66,94 @@ class ProcessingJobOut(BaseModel):
     last_error: str | None
     created_at: str
     updated_at: str
+
+
+class PurchaseOrderLineIn(BaseModel):
+    sku: str | None = Field(default=None, max_length=100)
+    description: str = Field(min_length=1, max_length=1000)
+    quantity: Decimal = Field(gt=0)
+    unit_price: Decimal = Field(ge=0)
+    tax_amount: Decimal = Field(default=Decimal("0"), ge=0)
+
+    @field_validator("sku", "description")
+    @classmethod
+    def clean_text(cls, value):
+        if isinstance(value, str):
+            value = value.strip()
+            if not value:
+                raise ValueError("Value cannot be blank.")
+        return value
+
+
+class DeliveryReceiptLineIn(BaseModel):
+    sku: str | None = Field(default=None, max_length=100)
+    description: str = Field(min_length=1, max_length=1000)
+    quantity: Decimal = Field(gt=0)
+
+    @field_validator("sku", "description")
+    @classmethod
+    def clean_text(cls, value):
+        if isinstance(value, str):
+            value = value.strip()
+            if not value:
+                raise ValueError("Value cannot be blank.")
+        return value
+
+
+class PurchaseOrderCreate(BaseModel):
+    order_number: str = Field(min_length=1, max_length=100)
+    supplier_name: str = Field(min_length=1, max_length=255)
+    currency: str = Field(pattern=r"^[A-Za-z]{3}$")
+    order_date: str | None = Field(default=None, max_length=20)
+    tax_total: Decimal = Field(default=Decimal("0"), ge=0)
+    other_charges: Decimal = Field(default=Decimal("0"), ge=0)
+    source_document_id: str | None = None
+    line_items: list[PurchaseOrderLineIn] = Field(min_length=1, max_length=500)
+
+    @field_validator("order_number", "supplier_name")
+    @classmethod
+    def trim_required_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Value cannot be blank.")
+        return value
+
+    @field_validator("currency")
+    @classmethod
+    def normalize_currency(cls, value: str) -> str:
+        return value.upper()
+
+
+class DeliveryReceiptCreate(BaseModel):
+    receipt_number: str = Field(min_length=1, max_length=100)
+    po_reference: str = Field(min_length=1, max_length=100)
+    supplier_name: str = Field(min_length=1, max_length=255)
+    delivery_date: str | None = Field(default=None, max_length=20)
+    source_document_id: str | None = None
+    line_items: list[DeliveryReceiptLineIn] = Field(min_length=1, max_length=500)
+
+    @field_validator("receipt_number", "po_reference", "supplier_name")
+    @classmethod
+    def trim_required_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Value cannot be blank.")
+        return value
+
+
+class ReconcileRequest(BaseModel):
+    invoice_document_id: str
+    purchase_order_id: str | None = None
+    delivery_receipt_id: str | None = None
+
+
+class ReconciliationRunOut(BaseModel):
+    id: str
+    invoice_document_id: str
+    purchase_order_id: str | None
+    delivery_receipt_id: str | None
+    report: dict
+    created_at: str
 
 
 class InvoiceFields(BaseModel):

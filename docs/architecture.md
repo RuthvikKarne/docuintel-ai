@@ -24,6 +24,12 @@ sequenceDiagram
   Reviewer->>UI: Inspect, correct, approve/reject
   UI->>API: POST review decision
   API->>DB: Persist current review state
+  Reviewer->>UI: Create/verify PO and receipt records
+  UI->>API: POST structured records and reconciliation request
+  API->>DB: Save organization-scoped evidence report
+  API-->>UI: Matched fields, discrepancies, and review signals
 ```
+
+The deterministic reconciliation engine compares invoice fields and lines with the selected or referenced order and latest matching receipt. Fuzzy description candidates require human confirmation, and every report leaves payment authorization false.
 
 Current operational state remains a local demonstration. SQLite is adequate for a single-worker demo but not high-volume multi-host processing. The planned evolution is PostgreSQL + Alembic, stronger account provisioning, versioned audit events, and S3-compatible storage. Authentication has no registration throttling, email verification, or token revocation endpoint yet.
