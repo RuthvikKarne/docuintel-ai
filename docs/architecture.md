@@ -1,6 +1,6 @@
 # Architecture
 
-The current implementation is a modular FastAPI application with a local file store, SQLAlchemy metadata, SQLite for zero-setup development, and an in-process background task. Processing modules isolate PDF/OCR, classification, extraction, and financial validation.
+The current implementation is a modular FastAPI application with a local file store, SQLAlchemy metadata, SQLite for zero-setup development, and an in-process background task. Authentication uses scrypt password hashes and HMAC-signed bearer tokens. Every document operation derives its organization scope from the authenticated user. Processing modules isolate PDF/OCR, classification, extraction, and financial validation.
 
 ```mermaid
 sequenceDiagram
@@ -24,4 +24,4 @@ sequenceDiagram
   API->>DB: Persist current review state
 ```
 
-Current operational state is appropriate for a single-user local demonstration. The planned evolution is PostgreSQL + Alembic, a durable task broker, authenticated users, enforced tenant ownership, versioned audit events, and S3-compatible storage. These are not yet implemented.
+Current operational state remains a local demonstration. The planned evolution is PostgreSQL + Alembic, a durable task broker, stronger account provisioning, versioned audit events, and S3-compatible storage. Authentication exists but has no registration throttling, email verification, or token revocation endpoint yet.

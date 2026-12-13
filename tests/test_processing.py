@@ -1,6 +1,8 @@
 from decimal import Decimal
 
 from app.processing import classify, extract_invoice, validate_invoice
+from app.auth import create_access_token, hash_password, verify_password, _token_user_id
+import uuid
 
 
 def test_classification_has_unknown_fallback():
@@ -25,3 +27,16 @@ def test_unknown_information_is_not_invented():
     data = extract_invoice("INVOICE\nWe appreciate your business")
     assert data["invoice_number"] is None
     assert data["total_amount"] is None
+
+
+def test_password_hash_and_signed_access_token():
+    password_hash = hash_password("a secure test password")
+    assert password_hash.startswith("scrypt$")
+    assert verify_password("a secure test password", password_hash)
+    assert not verify_password("incorrect password", password_hash)
+    user_id = str(uuid.uuid4())
+    token = create_access_token(user_id)
+    assert _token_user_id(token) == user_id
+    payload, _ = token.split(".", 1)
+    tampered = payload[:-1] + ("A" if payload[-1] != "A" else "B")
+    assert _token_user_id(f"{tampered}.{token.split('.')[1]}") is None

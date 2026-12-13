@@ -2,19 +2,20 @@
 
 **Document intake and financial review for finance operations.** DocuIntel accepts PDF/JPEG/PNG files, extracts text, classifies common finance documents, validates invoice fields, detects exact duplicates, and gives a reviewer a simple queue to inspect and decide.
 
-> Current status: runnable MVP foundation. This is a local portfolio demo, not a production financial system. Authentication, real authorization, managed object storage, durable queueing, reconciliation, and RAG are not implemented yet. Do not upload confidential documents.
+> Current status: runnable MVP foundation with account authentication and organization-scoped API access. This remains a local portfolio demo, not a production financial system. Managed object storage, durable queueing, reconciliation, and RAG are not implemented yet. Do not upload confidential documents.
 
 ## What works now
 
 - Multi-file upload with content signature, media type, and file-size validation.
-- SHA-256 duplicate detection scoped to an organization header.
+- SHA-256 duplicate detection scoped to the authenticated user's organization.
 - Local private file storage and SQLite metadata.
 - Asynchronous-in-request background processing with status and failure capture.
 - Native PDF text extraction; optional page OCR fallback when Tesseract is installed.
 - Lightweight deterministic classification, including an `unknown` result.
 - Schema-shaped invoice fields, missing-field findings, and Decimal-based subtotal/tax/total validation.
 - Review, correction, approval, and rejection endpoints plus a responsive review dashboard.
-- Tenant filters in the data access layer, OpenAPI docs, Docker setup, and an initial test suite.
+- Organization registration, signed bearer login, password hashing, organization-scoped queries, and admin-created reviewer accounts.
+- OpenAPI docs, Docker setup, and an initial test suite.
 
 ## Run locally
 
@@ -40,17 +41,21 @@ Uploaded files and the SQLite database are stored under `data/` (or the mounted 
 
 ## Configuration
 
-Copy `.env.example` to `.env` and set `DOCUINTEL_DATA_DIR`, `DOCUINTEL_DATABASE_URL`, `DOCUINTEL_MAX_UPLOAD_MB`, and `DOCUINTEL_OCR_ENABLED`. No credentials are required for the local baseline.
+Copy `.env.example` to `.env` and set `DOCUINTEL_DATA_DIR`, `DOCUINTEL_DATABASE_URL`, `DOCUINTEL_MAX_UPLOAD_MB`, and `DOCUINTEL_OCR_ENABLED`. Set `DOCUINTEL_AUTH_SECRET` to a long random value for deployments; local development generates a persistent secret in the private data directory if this value is empty.
 
 ## API sketch
 
-All application endpoints are under `/api/v1`. Upload uses multipart form field `files` and optional `X-Organization-ID` (defaults to `demo`).
+All application endpoints are under `/api/v1`. Register the first organization administrator, then send `Authorization: Bearer <access_token>` on protected endpoints. Document organization is derived from the authenticated account; caller-supplied organization and reviewer headers do not affect identity or scope.
 
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/health` | Liveness check |
-| POST | `/api/v1/documents` | Upload one or more documents |
-| GET | `/api/v1/documents` | List documents, optional `status` filter |
+| POST | `/api/v1/auth/register` | Create an organization and first admin account |
+| POST | `/api/v1/auth/login` | Log in and receive a 12-hour bearer token |
+| GET | `/api/v1/auth/me` | Get the authenticated account and organization |
+| POST | `/api/v1/users` | Admin creates a reviewer account in the same organization |
+| POST | `/api/v1/documents` | Upload documents (bearer token required) |
+| GET | `/api/v1/documents` | List current organization documents, optional `status` filter |
 | GET | `/api/v1/documents/{id}` | Read status and extracted fields |
 | GET | `/api/v1/documents/{id}/file` | Download original, scoped by organization |
 | GET | `/api/v1/documents/{id}/text` | Read page-tagged extracted text |
@@ -73,15 +78,17 @@ flowchart LR
   Browser --> Review[Human review dashboard]
 ```
 
-The MVP intentionally starts with a deterministic, local pipeline. PostgreSQL, Redis/Celery, tenant identity, S3-compatible storage, pgvector, and model-backed extraction are planned architecture options rather than implemented claims.
+The MVP intentionally starts with a deterministic, local pipeline. PostgreSQL, Redis/Celery, S3-compatible storage, pgvector, and model-backed extraction are planned architecture options rather than implemented claims.
 
 ## Evaluation and tests
 
-Run `python -m pytest`. Tests cover classification fallback, missing fields, deterministic financial validation, upload validation, duplicate detection, organization-scoped document access, health, and a review decision. These are engineering tests, not an accuracy benchmark. No benchmark results are claimed. The next evaluation step is a versioned synthetic invoice set with held-out examples and extraction/classification metrics.
+Run `python -m pytest`. Tests cover classification fallback, missing fields, deterministic financial validation, password hashing and token integrity, registration/login, role checks, upload validation, duplicate detection, cross-organization access denial, and review decisions. These are engineering tests, not an accuracy benchmark. No benchmark results are claimed. The next evaluation step is a versioned synthetic invoice set with held-out examples and extraction/classification metrics.
 
 ## Security and limitations
 
-- The UI and API are for local demonstration. The organization/reviewer headers are identifiers, **not authentication or authorization**; callers can spoof them. Do not expose this service to a network or use it for real approvals.
+- Passwords use scrypt hashing; bearer tokens are HMAC signed, expire after 12 hours, and are checked against active user records. The first account registered for an organization becomes its administrator. Tenant scope comes from that authenticated account, not caller-supplied headers.
+- Registration is open and has no rate limiter or email verification yet. Use a strong unique password, configure `DOCUINTEL_AUTH_SECRET`, and do not expose this demo publicly for production use.
+- The browser stores the short-lived token in per-tab `sessionStorage`. Production should consider HttpOnly secure cookies and CSRF protections if changing the token transport.
 - There is no durable broker: FastAPI background tasks run in-process and can be lost if the process exits. Failed jobs are visible but have no retry scheduler yet.
 - OCR depends on local Tesseract installation and language packs. Extraction is a regex baseline and may miss varied layouts. Missing information remains missing and is flagged.
 - Review history currently stores the latest reviewer and note on the document; a full immutable audit/correction history is future work.
@@ -91,6 +98,6 @@ Run `python -m pytest`. Tests cover classification fallback, missing fields, det
 
 1. **MVP foundation (current):** local intake, extraction, invoice checks, review UI, API, Docker, tests.
 2. **Advanced workflows:** normalized purchase orders and delivery receipts, deterministic three-way reconciliation, evaluated hybrid retrieval with citations, duplicate/anomaly review signals.
-3. **Hardening:** authentication/RBAC, enforced tenant isolation, durable retries, PostgreSQL migrations, object storage, audit history, CI, operational metrics, deployment and security review.
+3. **Hardening:** rate-limited invitations, durable retries, PostgreSQL migrations, object storage, audit history, CI, operational metrics, deployment and security review.
 
 Suggested commit: `feat: build DocuIntel document intake MVP`

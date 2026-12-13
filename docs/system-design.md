@@ -15,4 +15,4 @@ Each upload persists the file before its metadata row, then records a queued row
 
 ## Known limitations
 
-The demo accepts organization identity from a request header, so tenant isolation is not an enforced security boundary. There is no authentication, durable queue, immutable audit table, or deployed service. Do not expose it to untrusted users.
+Registration creates an organization and its initial administrator. Login returns a signed, 12-hour bearer token. Each document API query scopes by the active user’s organization; organization and reviewer headers do not affect that scope. Administrators may create reviewer users within their own organization. The demo still has no registration throttling, token revocation UI, durable queue, immutable audit table, or deployed service. Do not expose it to untrusted users.
