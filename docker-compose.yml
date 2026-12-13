@@ -1,0 +1,14 @@
+services:
+  docuintel:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      DOCUINTEL_DATA_DIR: /app/data
+      DOCUINTEL_DATABASE_URL: sqlite:////app/data/docuintel.db
+      DOCUINTEL_MAX_UPLOAD_MB: 20
+      DOCUINTEL_OCR_ENABLED: "true"
+    volumes:
+      - docuintel_data:/app/data
+volumes:
+  docuintel_data:
