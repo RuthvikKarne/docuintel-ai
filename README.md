@@ -12,6 +12,14 @@ A user creates a workspace, uploads an invoice or related PDF/image, and gets a 
 
 A reviewer can also keep purchase orders and delivery receipts in the workspace and compare them with an invoice. DocuIntel saves a reconciliation report with evidence for human review. Users can search extracted passages or ask questions that return cited source passages; simple queue counts use a database query. The app does not make payment decisions.
 
+### At a glance
+
+- **For:** finance teams that need a review queue for incoming invoices and related documents.
+- **Input:** PDF, JPEG, or PNG files, plus optional purchase orders and delivery receipts.
+- **Output:** extracted text and invoice fields, validation findings, duplicate warnings, review decisions, and reconciliation evidence.
+- **Human role:** reviewers verify the source document and make the final decision.
+- **Not included:** payment execution, guaranteed extraction accuracy, or autonomous approval.
+
 ## Animated workflow
 
 The dots on the arrows show the normal document path. The review and reconciliation paths are optional human steps. GitHub renders Mermaid diagrams in Markdown; Mermaid's edge animation syntax depends on the Mermaid version GitHub currently serves. If a renderer does not support animation, the labels and arrows still show the workflow.
@@ -92,6 +100,21 @@ docker compose ps
 
 Open [http://localhost:8000](http://localhost:8000). Compose starts PostgreSQL, Redis, the web app, a background worker, and the backup loop. The API port binds to localhost only. It creates persistent local volumes for the database, document files, and backups. The default database password is only for local development. Compose starts with a new PostgreSQL volume; it does not automatically copy data from an existing SQLite `data/` directory.
 
+Useful commands:
+
+```powershell
+# Check service status
+docker compose ps
+
+# Follow application and worker logs
+docker compose logs -f docuintel worker
+
+# Stop services and keep data volumes
+docker compose down
+```
+
+The web app is at `/`, the API reference is at `/docs`, and readiness is at `/ready`. The first user to register creates the workspace administrator. If port 8000 is already occupied, change the host side of the port mapping in `docker-compose.yml` (for example, `127.0.0.1:8002:8000`) and open that port instead.
+
 Stop the services while retaining volumes with `docker compose down`. To remove the local database, files, and backup volumes as well, `docker compose down -v` is destructive.
 
 ### Production Compose template
@@ -103,6 +126,10 @@ docker compose --env-file .env.production -f docker-compose.yml -f docker-compos
 ```
 
 The overlay requires HTTPS, Secure cookies, verified email, Redis-backed rate limiting, and ClamAV scanning; it removes the API's public host port and puts Caddy in front to obtain and renew TLS certificates. Confirm the DNS and firewall setup before starting it. The production overlay has not been run here because it requires your real domain and SMTP credentials.
+
+### Vercel deployment note
+
+Vercel can serve the FastAPI app, but its function filesystem is temporary. When `VERCEL=1` and `DOCUINTEL_DATA_DIR` is unset, DocuIntel uses `/tmp/docuintel` so startup does not try to create directories in the read-only deployment bundle. This is only a preview/smoke-test fallback: the default SQLite database, uploaded files, and generated auth secret in `/tmp` are not durable and may not be shared between function instances. Do not use this fallback for real documents or accounts. A persistent deployment needs hosted PostgreSQL, durable S3-compatible document storage, a stable `DOCUINTEL_AUTH_SECRET`, and a separately hosted worker and backup process. The Docker Compose deployment above supplies the continuous worker and backup services.
 
 ## First use
 
@@ -138,9 +165,9 @@ Application endpoints are under `/api/v1`. Browser sessions use HttpOnly cookies
 
 ## Configuration
 
-Start from [`.env.example`](.env.example). Set a long random `DOCUINTEL_AUTH_SECRET` for any shared environment. Enable `DOCUINTEL_COOKIE_SECURE=true` behind HTTPS. Email verification requires SMTP configuration. Setting `DOCUINTEL_CLAMAV_HOST` enables upload scanning; scanner outages then block uploads. Set `DOCUINTEL_REQUIRE_MALWARE_SCAN=true` to make the app refuse to start unless a scanner is configured. `DOCUINTEL_RATE_LIMIT_REDIS_URL` enables shared authentication rate limits; without it, the development fallback is per process. `DOCUINTEL_DOCUMENT_RETENTION_DAYS=0` disables scheduled deletion; select a positive value only after defining a retention policy. S3-compatible storage requires an existing bucket and credentials from the SDK's credential chain. Sentry reporting is optional via `DOCUINTEL_SENTRY_DSN`.
+Start from [`.env.example`](.env.example). Set a long random `DOCUINTEL_AUTH_SECRET` for any shared environment. Enable `DOCUINTEL_COOKIE_SECURE=true` behind HTTPS. Email verification requires SMTP configuration. Setting `DOCUINTEL_CLAMAV_HOST` enables upload scanning; scanner outages then block uploads. Set `DOCUINTEL_REQUIRE_MALWARE_SCAN=true` to make the app refuse to start unless a scanner is configured. Set `DOCUINTEL_RATE_LIMIT_REDIS_URL` to use shared authentication rate limits; without it, the development fallback is per process. Docker Compose configures Redis by default. `DOCUINTEL_DOCUMENT_RETENTION_DAYS=0` disables scheduled deletion; select a positive value only after defining a retention policy. S3-compatible storage requires an existing bucket and credentials from the SDK's credential chain. Sentry reporting is optional via `DOCUINTEL_SENTRY_DSN`.
 
-Rate limiting is in-memory and per process, so a multi-worker deployment needs a shared gateway or distributed limiter. Restrict `/metrics` to trusted networks. Keep secrets out of source control.
+Restrict `/metrics` to trusted networks. Keep secrets out of source control.
 
 ## Backups and restore
 

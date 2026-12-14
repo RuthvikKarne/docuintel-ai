@@ -10,7 +10,12 @@ load_dotenv()
 
 class Settings:
     def __init__(self) -> None:
-        self.data_dir = Path(os.getenv("DOCUINTEL_DATA_DIR", "./data")).resolve()
+        # Vercel's deployment bundle is read-only. Use its writable scratch area
+        # when no explicit data directory is supplied; it is ephemeral and is
+        # intended only to let preview/smoke deployments start without storage
+        # services configured.
+        default_data_dir = "/tmp/docuintel" if os.getenv("VERCEL") == "1" else "./data"
+        self.data_dir = Path(os.getenv("DOCUINTEL_DATA_DIR", default_data_dir)).resolve()
         self.upload_dir = self.data_dir / "uploads"
         self.database_url = os.getenv("DOCUINTEL_DATABASE_URL", f"sqlite:///{self.data_dir / 'docuintel.db'}")
         self.max_upload_bytes = int(os.getenv("DOCUINTEL_MAX_UPLOAD_MB", "20")) * 1024 * 1024
