@@ -56,6 +56,7 @@ flowchart LR
 - Purchase orders, delivery receipts, and evidence-backed three-way reconciliation. Fuzzy descriptions only create a candidate for human confirmation.
 - Tenant-scoped document search with lexical and signed feature-hash retrieval, plus extractive answers with citations and abstention when evidence is missing.
 - Organization accounts, admin/reviewer roles, scrypt password hashing, optional email verification, browser sessions, and bearer-token API access.
+- Optional fail-closed ClamAV upload scanning, shared Redis authentication rate limits, administrator document deletion, and opt-in age-based document retention.
 - Application audit events, OpenAPI docs, schema migrations, health/readiness checks, Prometheus-format request metrics, optional Sentry reporting, and a Docker backup service.
 
 ## Run locally
@@ -89,9 +90,19 @@ docker compose up --build -d
 docker compose ps
 ```
 
-Open [http://localhost:8000](http://localhost:8000). Compose starts PostgreSQL, the web app, a background worker, and the backup loop. It creates persistent local volumes for the database, document files, and backups. The default database password is only for local development. Compose starts with a new PostgreSQL volume; it does not automatically copy data from an existing SQLite `data/` directory.
+Open [http://localhost:8000](http://localhost:8000). Compose starts PostgreSQL, Redis, the web app, a background worker, and the backup loop. The API port binds to localhost only. It creates persistent local volumes for the database, document files, and backups. The default database password is only for local development. Compose starts with a new PostgreSQL volume; it does not automatically copy data from an existing SQLite `data/` directory.
 
 Stop the services while retaining volumes with `docker compose down`. To remove the local database, files, and backup volumes as well, `docker compose down -v` is destructive.
+
+### Production Compose template
+
+The production overlay requires a domain that points to the host, inbound ports 80/443, SMTP credentials, strong secrets, and enough memory for ClamAV. Copy `.env.production.example` to the ignored `.env.production` file, replace every placeholder, and use different random secrets for PostgreSQL and `DOCUINTEL_AUTH_SECRET`. Generate a secret with `python -c "import secrets; print(secrets.token_hex(32))"`; run it separately for each secret and keep the output in your secret manager. Pick a tested, pinned ClamAV image tag for a controlled deployment.
+
+```powershell
+docker compose --env-file .env.production -f docker-compose.yml -f docker-compose.production.yml --profile security up --build -d
+```
+
+The overlay requires HTTPS, Secure cookies, verified email, Redis-backed rate limiting, and ClamAV scanning; it removes the API's public host port and puts Caddy in front to obtain and renew TLS certificates. Confirm the DNS and firewall setup before starting it. The production overlay has not been run here because it requires your real domain and SMTP credentials.
 
 ## First use
 
@@ -118,6 +129,7 @@ Application endpoints are under `/api/v1`. Browser sessions use HttpOnly cookies
 | `GET` | `/api/v1/documents/{id}/file` | Download the scoped original |
 | `GET` | `/api/v1/documents/{id}/text` | Read extracted page text |
 | `POST` | `/api/v1/documents/{id}/review` | Correct or decide on a document |
+| `DELETE` | `/api/v1/documents/{id}` | Admin permanently removes the document and derived content |
 | `POST`, `GET` | `/api/v1/purchase-orders`, `/api/v1/delivery-receipts` | Create/list reconciliation records |
 | `POST` | `/api/v1/reconciliation` | Compare invoice, order, and receipt |
 | `GET` | `/api/v1/reconciliation/{run_id}` | Read a saved reconciliation report |
@@ -126,13 +138,15 @@ Application endpoints are under `/api/v1`. Browser sessions use HttpOnly cookies
 
 ## Configuration
 
-Start from [`.env.example`](.env.example). Set a long random `DOCUINTEL_AUTH_SECRET` for any shared environment. Enable `DOCUINTEL_COOKIE_SECURE=true` behind HTTPS. Email verification requires SMTP configuration. S3-compatible storage requires an existing bucket and credentials from the SDK's credential chain. Sentry reporting is optional via `DOCUINTEL_SENTRY_DSN`.
+Start from [`.env.example`](.env.example). Set a long random `DOCUINTEL_AUTH_SECRET` for any shared environment. Enable `DOCUINTEL_COOKIE_SECURE=true` behind HTTPS. Email verification requires SMTP configuration. Setting `DOCUINTEL_CLAMAV_HOST` enables upload scanning; scanner outages then block uploads. Set `DOCUINTEL_REQUIRE_MALWARE_SCAN=true` to make the app refuse to start unless a scanner is configured. `DOCUINTEL_RATE_LIMIT_REDIS_URL` enables shared authentication rate limits; without it, the development fallback is per process. `DOCUINTEL_DOCUMENT_RETENTION_DAYS=0` disables scheduled deletion; select a positive value only after defining a retention policy. S3-compatible storage requires an existing bucket and credentials from the SDK's credential chain. Sentry reporting is optional via `DOCUINTEL_SENTRY_DSN`.
 
 Rate limiting is in-memory and per process, so a multi-worker deployment needs a shared gateway or distributed limiter. Restrict `/metrics` to trusted networks. Keep secrets out of source control.
 
 ## Backups and restore
 
 Docker Compose runs a backup loop and stores database and document backups in the `docuintel_backups` volume, with a configurable local retention window. A local volume is not an off-site backup. Production deployments should encrypt backups, copy them to protected off-site storage, and rehearse restoration against an isolated database before relying on them. S3 backup upload is optional and requires bucket configuration and credentials.
+
+Document deletion removes the stored file, extracted text and fields, search chunks, processing job, and reconciliation reports that reference the document. It redacts earlier audit payloads for that document but retains the minimal audit event history. Automatic deletion is disabled unless `DOCUINTEL_DOCUMENT_RETENTION_DAYS` is positive; queued and processing documents are skipped. Backups can retain deleted content until their configured retention expires, so set matching off-site backup lifecycle rules. Versioned S3 buckets may retain prior object versions after deletion.
 
 ## Tests and evaluation
 

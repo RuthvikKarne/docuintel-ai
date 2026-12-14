@@ -2,6 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 import os
 import secrets
+from sqlalchemy.engine import make_url
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -36,6 +37,13 @@ class Settings:
         self.auto_create_schema = os.getenv("DOCUINTEL_AUTO_CREATE_SCHEMA", schema_default).lower() in {"1", "true", "yes"}
         self.rate_limit_auth_requests = int(os.getenv("DOCUINTEL_RATE_LIMIT_AUTH_REQUESTS", "10"))
         self.rate_limit_auth_window_seconds = int(os.getenv("DOCUINTEL_RATE_LIMIT_AUTH_WINDOW_SECONDS", "60"))
+        self.rate_limit_redis_url = os.getenv("DOCUINTEL_RATE_LIMIT_REDIS_URL", "").strip() or None
+        self.clamav_host = os.getenv("DOCUINTEL_CLAMAV_HOST", "").strip() or None
+        self.clamav_port = int(os.getenv("DOCUINTEL_CLAMAV_PORT", "3310"))
+        self.clamav_timeout_seconds = float(os.getenv("DOCUINTEL_CLAMAV_TIMEOUT_SECONDS", "15"))
+        self.require_malware_scan = os.getenv("DOCUINTEL_REQUIRE_MALWARE_SCAN", "false").lower() in {"1", "true", "yes"}
+        self.document_retention_days = max(0, int(os.getenv("DOCUINTEL_DOCUMENT_RETENTION_DAYS", "0")))
+        self.environment = os.getenv("DOCUINTEL_ENVIRONMENT", "development").lower()
         self.log_level = os.getenv("DOCUINTEL_LOG_LEVEL", "INFO").upper()
         self.sentry_dsn = os.getenv("DOCUINTEL_SENTRY_DSN")
         self.sentry_environment = os.getenv("DOCUINTEL_SENTRY_ENVIRONMENT", "development")
@@ -56,6 +64,33 @@ class Settings:
         except FileExistsError:
             pass
         return secret_file.read_bytes()
+
+    def validate_production(self) -> None:
+        if self.environment != "production":
+            return
+        problems = []
+        if not self._auth_secret or len(self._auth_secret.encode("utf-8")) < 32:
+            problems.append("DOCUINTEL_AUTH_SECRET must contain at least 32 bytes")
+        if not self.database_url.startswith("postgresql"):
+            problems.append("DOCUINTEL_DATABASE_URL must use PostgreSQL")
+        else:
+            password = make_url(self.database_url).password or ""
+            if len(password) < 32:
+                problems.append("PostgreSQL password must contain at least 32 characters")
+        if not self.cookie_secure:
+            problems.append("DOCUINTEL_COOKIE_SECURE must be true")
+        if not self.public_base_url.startswith("https://"):
+            problems.append("DOCUINTEL_PUBLIC_BASE_URL must use HTTPS")
+        if not self.require_email_verification:
+            problems.append("DOCUINTEL_REQUIRE_EMAIL_VERIFICATION must be true")
+        if not all((self.smtp_host, self.smtp_from, self.smtp_user, self.smtp_password)):
+            problems.append("SMTP host, sender, username, and password must be configured")
+        if not self.rate_limit_redis_url:
+            problems.append("DOCUINTEL_RATE_LIMIT_REDIS_URL must be configured")
+        if not self.require_malware_scan or not self.clamav_host:
+            problems.append("Required ClamAV malware scanning must be configured")
+        if problems:
+            raise RuntimeError("Production configuration is incomplete: " + "; ".join(problems))
 
 
 @lru_cache

@@ -1,4 +1,18 @@
 services:
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  clamav:
+    image: ${DOCUINTEL_CLAMAV_IMAGE:-clamav/clamav:stable}
+    profiles: ["security"]
+    volumes:
+      - clamav_data:/var/lib/clamav
+
   db:
     image: postgres:16-alpine
     environment:
@@ -17,7 +31,7 @@ services:
     build: .
     command: ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       DOCUINTEL_DATA_DIR: /app/data
       DOCUINTEL_DATABASE_URL: postgresql+psycopg://docuintel:${POSTGRES_PASSWORD:-docuintel_local_only}@db:5432/docuintel
@@ -47,6 +61,13 @@ services:
       DOCUINTEL_SMTP_STARTTLS: ${DOCUINTEL_SMTP_STARTTLS:-true}
       DOCUINTEL_SMTP_USE_SSL: ${DOCUINTEL_SMTP_USE_SSL:-false}
       DOCUINTEL_RATE_LIMIT_AUTH_REQUESTS: ${DOCUINTEL_RATE_LIMIT_AUTH_REQUESTS:-10}
+      DOCUINTEL_RATE_LIMIT_AUTH_WINDOW_SECONDS: ${DOCUINTEL_RATE_LIMIT_AUTH_WINDOW_SECONDS:-60}
+      DOCUINTEL_RATE_LIMIT_REDIS_URL: ${DOCUINTEL_RATE_LIMIT_REDIS_URL:-redis://redis:6379/0}
+      DOCUINTEL_CLAMAV_HOST: ${DOCUINTEL_CLAMAV_HOST:-}
+      DOCUINTEL_CLAMAV_PORT: ${DOCUINTEL_CLAMAV_PORT:-3310}
+      DOCUINTEL_CLAMAV_TIMEOUT_SECONDS: ${DOCUINTEL_CLAMAV_TIMEOUT_SECONDS:-15}
+      DOCUINTEL_REQUIRE_MALWARE_SCAN: ${DOCUINTEL_REQUIRE_MALWARE_SCAN:-false}
+      DOCUINTEL_DOCUMENT_RETENTION_DAYS: ${DOCUINTEL_DOCUMENT_RETENTION_DAYS:-0}
       DOCUINTEL_LOG_LEVEL: ${DOCUINTEL_LOG_LEVEL:-INFO}
       DOCUINTEL_SENTRY_DSN: ${DOCUINTEL_SENTRY_DSN:-}
       DOCUINTEL_SENTRY_ENVIRONMENT: ${DOCUINTEL_SENTRY_ENVIRONMENT:-development}
@@ -57,8 +78,11 @@ services:
       interval: 10s
       timeout: 3s
       retries: 10
+      start_period: 180s
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 
   worker:
@@ -104,6 +128,7 @@ services:
       DOCUINTEL_S3_SERVER_SIDE_ENCRYPTION: ${DOCUINTEL_S3_SERVER_SIDE_ENCRYPTION:-AES256}
       DOCUINTEL_S3_KMS_KEY_ID: ${DOCUINTEL_S3_KMS_KEY_ID:-}
       DOCUINTEL_BACKUP_RETENTION_DAYS: ${DOCUINTEL_BACKUP_RETENTION_DAYS:-14}
+      DOCUINTEL_DOCUMENT_RETENTION_DAYS: ${DOCUINTEL_DOCUMENT_RETENTION_DAYS:-0}
       DOCUINTEL_BACKUP_INTERVAL_SECONDS: ${DOCUINTEL_BACKUP_INTERVAL_SECONDS:-86400}
       DOCUINTEL_BACKUP_S3_BUCKET: ${DOCUINTEL_BACKUP_S3_BUCKET:-}
       DOCUINTEL_BACKUP_S3_PREFIX: ${DOCUINTEL_BACKUP_S3_PREFIX:-docuintel-backups}
@@ -123,3 +148,4 @@ volumes:
   postgres_data:
   docuintel_data:
   docuintel_backups:
+  clamav_data:

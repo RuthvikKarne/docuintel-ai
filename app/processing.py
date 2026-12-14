@@ -69,7 +69,7 @@ def extract_invoice(text: str) -> dict:
         invoice_date=_first(r"(?:invoice\s+date|date)\s*[:#-]?\s*(\d{1,4}[/-]\d{1,2}[/-]\d{1,4})", text),
         supplier_name=_first(r"(?:supplier|vendor)\s*(?:name)?\s*[:#-]\s*([^\n]+)", text),
         supplier_tax_id=_first(r"(?:GSTIN|GST\s*(?:IN)?|tax\s*id)\s*[:#-]?\s*([A-Z0-9]{8,20})", text),
-        purchase_order_reference=_first(r"(?:purchase\s*order|PO)\s*(?:no\.?|number|#|ref(?:erence)?)?\s*[:#-]?\s*([A-Z0-9][A-Z0-9\-/]+)", text),
+        purchase_order_reference=_first(r"(?:purchase\s*order\b|(?<![A-Z0-9])PO(?![A-Z0-9]))\s*(?:no\.?|number|#|ref(?:erence)?)?\s*[:#-]?\s*([A-Z0-9][A-Z0-9\-/]+)", text),
         currency=_currency(text),
         subtotal=_money(r"(?:sub\s*total|subtotal)\s*[: ]\s*(?:INR|USD|EUR|₹|\$)?\s*([\d,]+(?:\.\d{1,2})?)", text),
         tax_amount=_money(r"(?:tax|GST|VAT)\s*(?:amount)?\s*[: ]\s*(?:INR|USD|EUR|₹|\$)?\s*([\d,]+(?:\.\d{1,2})?)", text),

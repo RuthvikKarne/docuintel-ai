@@ -105,6 +105,73 @@ def test_registration_password_policy_and_file_validation():
             settings.max_upload_bytes = old
 
 
+def test_admin_can_permanently_delete_document_and_derived_rows():
+    from pathlib import Path
+    from app.models import AuditEvent
+
+    with TestClient(app) as client:
+        owner, headers, _ = register(client, "Deletion workspace")
+        payload = pdf_bytes()
+        uploaded = client.post("/api/v1/documents", headers=headers,
+                               files={"files": ("delete-me.pdf", payload, "application/pdf")})
+        assert uploaded.status_code == 202
+        doc_id = uploaded.json()[0]["id"]
+        with SessionLocal() as db:
+            document = db.get(Document, doc_id)
+            path = Path(document.storage_path)
+            assert path.is_file()
+            db.add(DocumentChunk(
+                id=str(uuid.uuid4()), organization_id=owner["organization_id"],
+                document_id=doc_id, chunk_index=0, page_number=1,
+                text="synthetic private invoice text", token_count=4, embedding_json="{}",
+            ))
+            db.commit()
+
+        reviewer_email = f"{uuid.uuid4().hex}@example.test"
+        reviewer = client.post("/api/v1/users", headers=headers,
+                               json={"email": reviewer_email, "password": "a reviewer password"})
+        assert reviewer.status_code == 201
+        reviewer_login = client.post("/api/v1/auth/login", json={
+            "email": reviewer_email, "password": "a reviewer password",
+        }).json()
+        assert client.delete(f"/api/v1/documents/{doc_id}",
+                             headers={"Authorization": f"Bearer {reviewer_login['access_token']}"}).status_code == 403
+
+        deleted = client.delete(f"/api/v1/documents/{doc_id}", headers=headers)
+        assert deleted.status_code == 204
+        assert not path.exists()
+        assert client.get(f"/api/v1/documents/{doc_id}", headers=headers).status_code == 404
+        with SessionLocal() as db:
+            assert db.get(Document, doc_id) is None
+            assert db.query(ProcessingJob).filter_by(document_id=doc_id).count() == 0
+            assert db.query(DocumentChunk).filter_by(document_id=doc_id).count() == 0
+            audit = db.query(AuditEvent).filter_by(resource_id=doc_id, action="document.deleted").one()
+            assert json.loads(audit.after_json) == {"deleted": True}
+            previous = db.query(AuditEvent).filter(
+                AuditEvent.resource_id == doc_id,
+                AuditEvent.id != audit.id,
+            ).all()
+            assert previous
+            assert all(event.before_json is None and event.after_json is None and event.details_json is None
+                       for event in previous)
+
+
+def test_malware_detection_blocks_upload_before_storage(monkeypatch):
+    from app.malware_scan import MalwareDetected
+
+    def infected(*_args, **_kwargs):
+        raise MalwareDetected("test signature")
+
+    monkeypatch.setattr("app.main.scan_upload", infected)
+    with TestClient(app) as client:
+        _, headers, _ = register(client, "Malware scan workspace")
+        response = client.post("/api/v1/documents", headers=headers,
+                               files={"files": ("invoice.pdf", pdf_bytes(), "application/pdf")})
+        assert response.status_code == 422
+        assert response.json()["detail"] == "Upload rejected by malware scanner."
+        assert client.get("/api/v1/documents", headers=headers).json() == []
+
+
 def test_three_way_reconciliation_api_and_tenant_scope():
     with TestClient(app) as client:
         owner, headers, _ = register(client, "Reconciliation workspace")

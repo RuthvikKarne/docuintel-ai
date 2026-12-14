@@ -5,6 +5,7 @@ import time
 
 from app.backup import backup_database, backup_documents
 from app.config import get_settings
+from app.retention import purge_expired_documents
 
 
 def run() -> None:
@@ -17,6 +18,9 @@ def run() -> None:
             files_path = backup_documents()
             logger.info("Database backup created at %s", database_path)
             logger.info("Document backup created at %s", files_path)
+            removed = purge_expired_documents(get_settings().document_retention_days)
+            if removed:
+                logger.info("Document retention removed %s expired documents", removed)
         except Exception:
             logger.exception("Database backup failed; will retry at the next interval")
         time.sleep(interval)

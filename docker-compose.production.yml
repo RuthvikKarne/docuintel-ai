@@ -1,0 +1,59 @@
+services:
+  db:
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.production}
+
+  docuintel:
+    ports: !reset []
+    command: ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips='*'"]
+    environment:
+      DOCUINTEL_DATABASE_URL: postgresql+psycopg://docuintel:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.production}@db:5432/docuintel
+      DOCUINTEL_AUTH_SECRET: ${DOCUINTEL_AUTH_SECRET:?Set DOCUINTEL_AUTH_SECRET in .env.production}
+      DOCUINTEL_ENVIRONMENT: production
+      DOCUINTEL_COOKIE_SECURE: "true"
+      DOCUINTEL_REQUIRE_EMAIL_VERIFICATION: "true"
+      DOCUINTEL_PUBLIC_BASE_URL: https://${DOCUINTEL_DOMAIN:?Set DOCUINTEL_DOMAIN in .env.production}
+      DOCUINTEL_SMTP_HOST: ${DOCUINTEL_SMTP_HOST:?Set DOCUINTEL_SMTP_HOST in .env.production}
+      DOCUINTEL_SMTP_FROM: ${DOCUINTEL_SMTP_FROM:?Set DOCUINTEL_SMTP_FROM in .env.production}
+      DOCUINTEL_SMTP_USER: ${DOCUINTEL_SMTP_USER:?Set DOCUINTEL_SMTP_USER in .env.production}
+      DOCUINTEL_SMTP_PASSWORD: ${DOCUINTEL_SMTP_PASSWORD:?Set DOCUINTEL_SMTP_PASSWORD in .env.production}
+      DOCUINTEL_RATE_LIMIT_REDIS_URL: redis://redis:6379/0
+      DOCUINTEL_CLAMAV_HOST: clamav
+      DOCUINTEL_REQUIRE_MALWARE_SCAN: "true"
+    depends_on:
+      clamav:
+        condition: service_healthy
+
+  worker:
+    environment:
+      DOCUINTEL_DATABASE_URL: postgresql+psycopg://docuintel:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.production}@db:5432/docuintel
+
+  backup:
+    environment:
+      DOCUINTEL_DATABASE_URL: postgresql+psycopg://docuintel:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.production}@db:5432/docuintel
+
+  clamav:
+    image: ${DOCUINTEL_CLAMAV_IMAGE:-clamav/clamav:stable}
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    environment:
+      DOCUINTEL_DOMAIN: ${DOCUINTEL_DOMAIN:?Set DOCUINTEL_DOMAIN in .env.production}
+      ACME_EMAIL: ${ACME_EMAIL:?Set ACME_EMAIL in .env.production}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      docuintel:
+        condition: service_healthy
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -15,9 +15,17 @@ Direct local configuration defaults to SQLite and private files in `data/`. Tess
 
 ## Docker Compose
 
-`docker compose up --build` starts PostgreSQL, the API, the worker, and a daily database/document backup loop. The API applies the schema baseline before listening. The local Compose defaults (`POSTGRES_PASSWORD=docuintel_local_only`, no Secure cookie) are for a developer machine only. Change database credentials and set TLS, secrets, email, storage, and cookie settings before any shared deployment.
+`docker compose up --build -d` starts PostgreSQL, Redis, the API, the worker, and a daily database/document backup loop. The API applies the schema baseline before listening. The API port binds to loopback. The local Compose defaults (`POSTGRES_PASSWORD=docuintel_local_only`, no Secure cookie, and no malware scanner) are for a developer machine only.
 
-The Compose backup service creates a PostgreSQL custom-format dump and a checksum-manifested document archive immediately, repeats every `DOCUINTEL_BACKUP_INTERVAL_SECONDS` (default 86400), and retains local backups for `DOCUINTEL_BACKUP_RETENTION_DAYS` (default 14). Backups live in the `docuintel_backups` volume. To send copies to an existing S3 bucket, set `DOCUINTEL_BACKUP_S3_BUCKET` and provide credentials through the AWS SDK credential chain. The app does not create buckets or enable versioning for you.
+For a public deployment with TLS, copy `.env.production.example` to the ignored `.env.production`, replace every placeholder, point the domain's DNS records at the host, and allow inbound TCP ports 80 and 443. Generate independent secrets with `python -c "import secrets; print(secrets.token_hex(32))"` and put them in a secret manager. Select document retention only after your organization sets its retention and legal-hold policy. Then run:
+
+```powershell
+docker compose --env-file .env.production -f docker-compose.yml -f docker-compose.production.yml --profile security up --build -d
+```
+
+The production overlay requires PostgreSQL, a 32-byte auth secret, a strong database password, HTTPS, Secure cookies, verified email with SMTP, Redis rate limiting, and a configured ClamAV service. Caddy obtains certificates for the configured domain. ClamAV requires substantial memory; pin a tested image version. The overlay cannot be started without your real domain, secret values, and SMTP credentials. It is a deployment template, not a completed production deployment.
+
+The Compose backup service creates a PostgreSQL 16 custom-format dump and a checksum-manifested document archive immediately, repeats every `DOCUINTEL_BACKUP_INTERVAL_SECONDS` (default 86400), and retains local backups for `DOCUINTEL_BACKUP_RETENTION_DAYS` (default 14). Backups live in the `docuintel_backups` volume. To send copies to an existing S3 bucket, set `DOCUINTEL_BACKUP_S3_BUCKET` and provide credentials through the AWS SDK credential chain. The app does not create buckets or enable versioning for you.
 
 ## PostgreSQL and object storage
 
@@ -52,5 +60,5 @@ After restoring the database, restore document files into the configured local o
 - `/health` is a liveness check; `/ready` checks the database and configured storage adapter.
 - `/metrics` is Prometheus text format. Scrape only on a trusted network.
 - Set `DOCUINTEL_SENTRY_DSN` to enable optional Sentry exception reporting. Configure `DOCUINTEL_SENTRY_ENVIRONMENT` by deployment.
-- Use organization-specific backup retention and data-retention policies. This demo does not implement document deletion or legal holds.
+- Admin deletion and optional age-based document cleanup are implemented. Retention is disabled at zero days; the application does not implement legal holds or automatically remove data from retained backups or S3 object versions. Configure document, backup, and object lifecycle policies together.
 - Rehearse database and object-store recovery, and record actual recovery time and data-loss window for your deployment.

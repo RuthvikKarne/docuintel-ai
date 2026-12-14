@@ -37,10 +37,12 @@ from app.models import (
     ReconciliationRun,
     User,
 )
+from app.malware_scan import MalwareDetected, ScannerUnavailable, check_scanner, scan_upload
 from app.observability import configure_error_reporting
 from app.processing import validate_invoice
 from app.reconciliation import reconcile
 from app.retrieval import extractive_answer, hybrid_rank
+from app.retention import delete_document
 from app.schemas import (
     CreateUserRequest,
     AskRequest,
@@ -57,7 +59,7 @@ from app.schemas import (
     UserOut,
     VerifyEmailRequest,
 )
-from app.rate_limit import enforce_auth_rate_limit
+from app.rate_limit import check_rate_limit_store, enforce_auth_rate_limit
 from app.storage import get_storage
 
 ALLOWED = {"application/pdf": ".pdf", "image/jpeg": ".jpg", "image/png": ".png"}
@@ -71,7 +73,12 @@ _request_metric_lock = threading.Lock()
 async def lifespan(_: FastAPI):
     settings = get_settings()
     app.state.settings = settings
+    settings.validate_production()
     configure_error_reporting(settings)
+    if settings.require_malware_scan and not settings.clamav_host:
+        raise RuntimeError("DOCUINTEL_CLAMAV_HOST is required when DOCUINTEL_REQUIRE_MALWARE_SCAN is enabled.")
+    if settings.rate_limit_redis_url:
+        check_rate_limit_store(settings.rate_limit_redis_url)
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
     if settings.auto_create_schema:
         Base.metadata.create_all(bind=engine)
@@ -143,14 +150,25 @@ def health():
 
 @app.get("/ready")
 def readiness():
+    settings = get_settings()
     try:
         with engine.connect() as connection:
             connection.exec_driver_sql("SELECT 1")
         get_storage().check()
+        if settings.rate_limit_redis_url:
+            check_rate_limit_store(settings.rate_limit_redis_url)
+        if settings.require_malware_scan:
+            if not settings.clamav_host:
+                raise RuntimeError("Required malware scanner is not configured.")
+            check_scanner(settings.clamav_host, settings.clamav_port)
     except Exception as exc:
-        logger.exception("Readiness database check failed")
-        raise HTTPException(503, "Database is unavailable.") from exc
-    return {"status": "ready", "database": "ok", "storage": get_settings().storage_backend}
+        logger.exception("Readiness dependency check failed")
+        raise HTTPException(503, "A required dependency is unavailable.") from exc
+    return {
+        "status": "ready", "database": "ok", "storage": settings.storage_backend,
+        "rate_limiter": "redis" if settings.rate_limit_redis_url else "process-local",
+        "malware_scanner": "clamav" if settings.require_malware_scan else "not-required",
+    }
 
 
 @app.get("/metrics", include_in_schema=False)
@@ -403,6 +421,14 @@ async def upload_documents(files: list[UploadFile] = File(...), current_user: Us
         expected = {".pdf": ("application/pdf", b"%PDF-"), ".jpg": ("image/jpeg", b"\xff\xd8\xff"), ".jpeg": ("image/jpeg", b"\xff\xd8\xff"), ".png": ("image/png", b"\x89PNG\r\n\x1a\n")}
         if suffix not in expected or media not in ALLOWED or not payload.startswith(expected[suffix][1]) or expected[suffix][0] != media:
             raise HTTPException(415, f"{upload.filename}: upload a valid PDF, JPEG, or PNG file.")
+        try:
+            scan_upload(payload, get_settings().clamav_host, get_settings().clamav_port,
+                        get_settings().clamav_timeout_seconds)
+        except MalwareDetected as exc:
+            raise HTTPException(422, "Upload rejected by malware scanner.") from exc
+        except ScannerUnavailable as exc:
+            logger.exception("Configured malware scanner is unavailable")
+            raise HTTPException(503, "Malware scanning is temporarily unavailable; upload was not accepted.") from exc
         checksum = hashlib.sha256(payload).hexdigest()
         duplicate = db.scalar(select(Document).where(Document.organization_id == current_user.organization_id, Document.checksum == checksum))
         if duplicate:
@@ -688,6 +714,24 @@ def get_document(document_id: str, current_user: User = Depends(get_current_user
     if not doc:
         raise HTTPException(404, "Document not found.")
     return _as_out(doc)
+
+
+@app.delete("/api/v1/documents/{document_id}", status_code=204)
+def remove_document(document_id: str, current_user: User = Depends(require_roles("admin")), db: Session = Depends(get_db)):
+    """Permanently delete an organization's document, derived text, chunks, and job."""
+    document = db.scalar(select(Document).where(
+        Document.id == document_id,
+        Document.organization_id == current_user.organization_id,
+    ))
+    if not document:
+        raise HTTPException(404, "Document not found.")
+    try:
+        delete_document(db, document, current_user.id)
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Document deletion failed: %s", document_id)
+        raise HTTPException(503, "Document deletion could not be completed.") from exc
+    return Response(status_code=204)
 
 
 @app.get("/api/v1/documents/{document_id}/file")
