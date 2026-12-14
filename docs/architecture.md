@@ -28,6 +28,11 @@ sequenceDiagram
   UI->>API: POST structured records and reconciliation request
   API->>DB: Save organization-scoped evidence report
   API-->>UI: Matched fields, discrepancies, and review signals
+  Worker->>DB: Save page-aware text chunks and hashed vectors
+  Reviewer->>UI: Search or ask a workspace question
+  UI->>API: GET search / POST ask
+  API->>DB: Filter chunks by authenticated organization
+  API-->>UI: Ranked evidence with document/page citations
 ```
 
 The deterministic reconciliation engine compares invoice fields and lines with the selected or referenced order and latest matching receipt. Fuzzy description candidates require human confirmation, and every report leaves payment authorization false.

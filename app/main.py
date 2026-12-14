@@ -8,7 +8,7 @@ import uuid
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -19,6 +19,7 @@ from app.models import (
     DeliveryReceipt,
     DeliveryReceiptLineItem,
     Document,
+    DocumentChunk,
     Organization,
     ProcessingJob,
     PurchaseOrder,
@@ -28,8 +29,10 @@ from app.models import (
 )
 from app.processing import validate_invoice
 from app.reconciliation import reconcile
+from app.retrieval import extractive_answer, hybrid_rank
 from app.schemas import (
     CreateUserRequest,
+    AskRequest,
     DeliveryReceiptCreate,
     DocumentOut,
     LoginRequest,
@@ -392,6 +395,63 @@ def get_reconciliation(run_id: str, current_user: User = Depends(get_current_use
     if not run:
         raise HTTPException(404, "Reconciliation run not found.")
     return _run_out(run)
+
+
+def _retrieve_chunks(query: str, current_user: User, db: Session, limit: int, document_type: str | None) -> list[dict]:
+    statement = select(DocumentChunk, Document.filename, Document.document_type).join(
+        Document, Document.id == DocumentChunk.document_id,
+    ).where(
+        DocumentChunk.organization_id == current_user.organization_id,
+        Document.organization_id == current_user.organization_id,
+    )
+    if document_type:
+        statement = statement.where(Document.document_type == document_type)
+    rows = []
+    for chunk, filename, kind in db.execute(statement.limit(2000)):
+        rows.append({
+            "id": chunk.id, "organization_id": chunk.organization_id,
+            "document_id": chunk.document_id, "filename": filename,
+            "document_type": kind, "chunk_index": chunk.chunk_index,
+            "page_number": chunk.page_number, "text": chunk.text,
+            "token_count": chunk.token_count, "embedding_json": chunk.embedding_json,
+        })
+    return hybrid_rank(query, rows, limit)
+
+
+@app.get("/api/v1/search")
+def search_documents(q: str, limit: int = 5, document_type: str | None = None, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    query = q.strip()
+    if not query or len(query) > 500:
+        raise HTTPException(422, "Search query must contain 1 to 500 characters.")
+    if limit < 1 or limit > 20:
+        raise HTTPException(422, "Limit must be between 1 and 20.")
+    results = _retrieve_chunks(query, current_user, db, limit, document_type)
+    return {"query": query, "retrieval": "keyword_plus_signed_feature_hash_rrf", "results": results}
+
+
+@app.post("/api/v1/ask")
+def ask_documents(payload: AskRequest, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    query = payload.question
+    # Exact operational counts are SQL-backed; the answer model does not do arithmetic.
+    if any(term in query.casefold() for term in ("awaiting approval", "awaiting review", "pending approval")):
+        pending_filter = (
+            Document.organization_id == current_user.organization_id,
+            Document.document_type == "invoice",
+            Document.status.in_(["under_review", "validation_required"]),
+        )
+        count = db.scalar(select(func.count()).select_from(Document).where(*pending_filter)) or 0
+        docs = list(db.scalars(select(Document).where(*pending_filter).order_by(Document.created_at.desc()).limit(20)))
+        return {
+            "question": query,
+            "answer": f"{count} invoice(s) are awaiting review.",
+            "abstained": False,
+            "answer_method": "structured_sql",
+            "citations": [{"document_id": doc.id, "filename": doc.filename, "status": doc.status} for doc in docs[:20]],
+            "citation_note": "Citations list up to 20 matching invoices; the count is exact.",
+        }
+    results = _retrieve_chunks(query, current_user, db, 5, payload.document_type)
+    answer = extractive_answer(query, results)
+    return {"question": query, **answer, "answer_method": "extractive_with_citations", "retrieval": results}
 
 
 @app.get("/api/v1/documents", response_model=list[DocumentOut])

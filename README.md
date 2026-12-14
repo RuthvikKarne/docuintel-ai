@@ -2,7 +2,7 @@
 
 **Document intake and financial review for finance operations.** DocuIntel accepts PDF/JPEG/PNG files, extracts text, classifies common finance documents, validates invoice fields, detects exact duplicates, and gives a reviewer a simple queue to inspect and decide.
 
-> Current status: runnable MVP with authentication, organization-scoped access, a durable database-backed processing queue, and deterministic three-way reconciliation. This remains a local portfolio demo, not a production financial system. Hybrid retrieval/RAG is not implemented yet. Do not upload confidential documents.
+> Current status: runnable portfolio MVP with authentication, organization-scoped access, durable processing, three-way reconciliation, and cited document search with extractive answers. Retrieval uses a lightweight hashed-token vector baseline, not a learned embedding model. This remains a local demo, not a production financial system. Do not upload confidential documents.
 
 ## What works now
 
@@ -17,6 +17,8 @@
 - Organization registration, signed bearer login, password hashing, organization-scoped queries, and admin-created reviewer accounts.
 - Organization-scoped purchase orders and delivery receipts, plus invoice-to-order-to-delivery reconciliation with evidence references and stored reports.
 - Exact SKU/description matching; fuzzy description similarity only raises a human-confirmation candidate. Every report requires human review and explicitly keeps payment authorization false.
+- Page-aware text chunks with tenant-filtered keyword plus signed feature-hash retrieval, reciprocal-rank fusion, source citations, and extractive answers that abstain without direct keyword evidence.
+- A SQL-backed exact count for invoices awaiting review; financial aggregations are not delegated to question answering.
 - OpenAPI docs, Docker setup, and an initial test suite.
 
 ## Run locally
@@ -70,6 +72,8 @@ All application endpoints are under `/api/v1`. Register the first organization a
 | POST / GET | `/api/v1/delivery-receipts` | Create or list organization delivery receipts |
 | POST | `/api/v1/reconciliation` | Compare an extracted invoice with a purchase order and receipt; stores the evidence report |
 | GET | `/api/v1/reconciliation/{run_id}` | Read a saved reconciliation run within the current organization |
+| GET | `/api/v1/search?q=...` | Search extracted passages, optionally filtered by document type |
+| POST | `/api/v1/ask` | Answer from cited passages or return a structured SQL status count |
 
 Errors use FastAPI's JSON `detail` response. Interactive request/response schemas are exposed in `/docs`.
 
@@ -92,11 +96,11 @@ flowchart LR
   Recon --> DB
 ```
 
-The MVP uses its relational database as a durable job queue: upload and job records commit together; worker claims are atomic; transient failures retry up to three times; expired worker leases are reclaimed. This avoids a separate broker and keeps the local stack small. SQLite is suitable for the single-worker demo; PostgreSQL is planned for higher concurrency. Reconciliation is deterministic and uses a small monetary tolerance; similarity only suggests candidates for a person to verify. S3-compatible storage, pgvector, hybrid retrieval, and model-backed extraction remain planned.
+The MVP uses its relational database as a durable job queue: upload and job records commit together; worker claims are atomic; transient failures retry up to three times; expired worker leases are reclaimed. This avoids a separate broker and keeps the local stack small. SQLite is suitable for the single-worker demo; PostgreSQL is planned for higher concurrency. Reconciliation is deterministic and uses a small monetary tolerance; similarity only suggests candidates for a person to verify. Retrieval combines IDF-weighted keyword ranking and signed feature-hash token vectors with reciprocal-rank fusion. Feature hashing is lexical and collision-prone; it is not semantic embedding search. S3-compatible storage, learned embeddings, PostgreSQL full-text search/pgvector, cross-encoder reranking, and generated RAG answers remain planned.
 
 ## Evaluation and tests
 
-Run `python -m pytest`. Tests cover classification fallback, missing fields, deterministic financial validation, password hashing and token integrity, registration/login, role checks, upload validation, duplicate detection, cross-organization access denial, review decisions, retry behavior, expired-lease recovery, and reconciliation comparisons/API scoping. These are engineering tests, not an extraction accuracy benchmark. No benchmark results are claimed. The next evaluation step is a versioned synthetic invoice set with held-out examples and extraction/classification metrics.
+Run `python -m pytest` and `python evals/run_retrieval.py`. The retrieval script uses a small synthetic fixture (`synthetic-finance-retrieval-v1`) with five queries. The current run reports Precision@3 0.3333, Recall@3 1.0, MRR 1.0, and NDCG@3 1.0; these results describe only that fixture and are not a general quality claim. Tests also cover classification fallback, extraction and validation, password/token integrity, tenant isolation, review decisions, queue retries, and three-way reconciliation. No OCR or extraction accuracy benchmark is claimed.
 
 ## Security and limitations
 

@@ -5,7 +5,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.db import Base
-from app.models import Document, ProcessingJob
+from app.models import Document, DocumentChunk, ProcessingJob
 from app import worker
 
 
@@ -58,6 +58,9 @@ def test_worker_retries_transient_failure_then_completes(tmp_path, monkeypatch):
         assert job.status == "completed" and job.attempt_count == 3 and job.last_error is None
         assert document.status == "under_review"
         assert "AC-90" in document.extracted_data
+        chunks = db.query(DocumentChunk).filter_by(document_id=document_id).all()
+        assert len(chunks) == 1
+        assert chunks[0].page_number == 1 and "AC-90" in chunks[0].text
 
 
 def test_worker_recovers_expired_lease_and_marks_exhausted_jobs_failed(tmp_path, monkeypatch):

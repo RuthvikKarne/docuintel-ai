@@ -8,8 +8,9 @@ import time
 from sqlalchemy import and_, or_, select, update
 
 from app.db import Base, SessionLocal, engine
-from app.models import Document, ProcessingJob
+from app.models import Document, DocumentChunk, ProcessingJob
 from app.processing import classify, extract_image, extract_invoice, extract_pdf, validate_invoice
+from app.retrieval import make_chunks
 
 logger = logging.getLogger("docuintel.worker")
 LEASE_MINUTES = 15
@@ -99,6 +100,8 @@ def _extract_document(document: Document, db) -> None:
     document.page_count = pages
     document.status = "validation_required" if kind == "unknown" or issues else "under_review"
     document.error = None
+    db.query(DocumentChunk).filter(DocumentChunk.document_id == document.id).delete(synchronize_session=False)
+    db.add_all(DocumentChunk(**chunk) for chunk in make_chunks(document.id, document.organization_id, text))
 
 
 def process_job(job_id: str) -> str:

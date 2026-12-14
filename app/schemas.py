@@ -147,6 +147,19 @@ class ReconcileRequest(BaseModel):
     delivery_receipt_id: str | None = None
 
 
+class AskRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=500)
+    document_type: str | None = Field(default=None, pattern=r"^(invoice|purchase_order|delivery_receipt|expense_receipt|credit_note|unknown)$")
+
+    @field_validator("question")
+    @classmethod
+    def clean_question(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Question cannot be blank.")
+        return value
+
+
 class ReconciliationRunOut(BaseModel):
     id: str
     invoice_document_id: str

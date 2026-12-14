@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from app.db import SessionLocal
 from app.main import app
-from app.models import Document, ProcessingJob
+from app.models import Document, DocumentChunk, ProcessingJob
 
 
 def pdf_bytes():
@@ -144,3 +144,29 @@ def test_three_way_reconciliation_api_and_tenant_scope():
         assert client.get(f"/api/v1/reconciliation/{run['id']}", headers=headers).json()["report"] == run["report"]
         assert client.get(f"/api/v1/reconciliation/{run['id']}", headers=other_headers).status_code == 404
         assert len(client.get("/api/v1/purchase-orders", headers=other_headers).json()) == 0
+
+
+def test_search_and_question_answering_are_cited_and_tenant_scoped():
+    from app.retrieval import hashed_vector
+    with TestClient(app) as client:
+        owner, headers, _ = register(client, "Search workspace")
+        other, other_headers, _ = register(client, "Private search workspace")
+        doc_ids = [str(uuid.uuid4()), str(uuid.uuid4())]
+        with SessionLocal() as db:
+            for doc_id, org_id, filename, text in [
+                (doc_ids[0], owner["organization_id"], "terms.pdf", "Payment terms are net 30 days from invoice date."),
+                (doc_ids[1], other["organization_id"], "private.pdf", "Supplier payment terms are net 90 days."),
+            ]:
+                db.add(Document(id=doc_id, organization_id=org_id, filename=filename, media_type="application/pdf", checksum=uuid.uuid4().hex, storage_path="missing.pdf", status="under_review", document_type="invoice"))
+                vector = json.dumps(hashed_vector(text))
+                db.add(DocumentChunk(id=str(uuid.uuid4()), organization_id=org_id, document_id=doc_id, chunk_index=0, page_number=2, text=text, token_count=len(text.split()), embedding_json=vector))
+            db.commit()
+        search = client.get("/api/v1/search", headers=headers, params={"q": "payment terms net 30", "limit": 5})
+        assert search.status_code == 200
+        assert all(row["document_id"] == doc_ids[0] for row in search.json()["results"])
+        answer = client.post("/api/v1/ask", headers=headers, json={"question": "What are the payment terms?"})
+        assert answer.status_code == 200
+        assert "net 30 days" in answer.json()["answer"]
+        assert answer.json()["citations"][0]["document_id"] == doc_ids[0]
+        count = client.post("/api/v1/ask", headers=headers, json={"question": "How many invoices are awaiting approval?"})
+        assert count.json()["answer_method"] == "structured_sql"
