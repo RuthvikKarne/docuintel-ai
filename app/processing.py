@@ -73,7 +73,7 @@ def extract_invoice(text: str) -> dict:
         currency=_currency(text),
         subtotal=_money(r"(?:sub\s*total|subtotal)\s*[: ]\s*(?:INR|USD|EUR|₹|\$)?\s*([\d,]+(?:\.\d{1,2})?)", text),
         tax_amount=_money(r"(?:tax|GST|VAT)\s*(?:amount)?\s*[: ]\s*(?:INR|USD|EUR|₹|\$)?\s*([\d,]+(?:\.\d{1,2})?)", text),
-        total_amount=_money(r"(?:grand\s*total|\btotal\s*amount\b|amount\s*due|\btotal\b)\s*[: ]\s*(?:INR|USD|EUR|₹|\$)?\s*([\d,]+(?:\.\d{1,2})?)", text),
+        total_amount=_money(r"(?:grand\s*total|\btotal\s*amount\b|amount\s*due|(?<!sub )\btotal\b)\s*[: ]\s*(?:INR|USD|EUR|₹|\$)?\s*([\d,]+(?:\.\d{1,2})?)", text),
     )
     return json.loads(fields.model_dump_json())
 

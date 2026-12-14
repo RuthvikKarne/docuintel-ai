@@ -4,5 +4,9 @@ __pycache__/
 .pytest_cache/
 *.py[cod]
 data/
+backups/
 *.db
+*.dump
+*.sqlite3
+*.tar.gz
 .DS_Store

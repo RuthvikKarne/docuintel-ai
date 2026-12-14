@@ -1,34 +1,125 @@
 services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: docuintel
+      POSTGRES_USER: docuintel
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-docuintel_local_only}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U docuintel -d docuintel"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
   docuintel:
     build: .
+    command: ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
     ports:
       - "8000:8000"
     environment:
       DOCUINTEL_DATA_DIR: /app/data
-      DOCUINTEL_DATABASE_URL: sqlite:////app/data/docuintel.db
+      DOCUINTEL_DATABASE_URL: postgresql+psycopg://docuintel:${POSTGRES_PASSWORD:-docuintel_local_only}@db:5432/docuintel
+      DOCUINTEL_AUTO_CREATE_SCHEMA: "false"
       DOCUINTEL_MAX_UPLOAD_MB: 20
       DOCUINTEL_OCR_ENABLED: "true"
+      DOCUINTEL_STORAGE_BACKEND: ${DOCUINTEL_STORAGE_BACKEND:-local}
+      DOCUINTEL_S3_BUCKET: ${DOCUINTEL_S3_BUCKET:-}
+      DOCUINTEL_S3_REGION: ${DOCUINTEL_S3_REGION:-}
+      DOCUINTEL_S3_ENDPOINT_URL: ${DOCUINTEL_S3_ENDPOINT_URL:-}
+      DOCUINTEL_S3_PREFIX: ${DOCUINTEL_S3_PREFIX:-docuintel}
+      DOCUINTEL_S3_SERVER_SIDE_ENCRYPTION: ${DOCUINTEL_S3_SERVER_SIDE_ENCRYPTION:-AES256}
+      DOCUINTEL_S3_KMS_KEY_ID: ${DOCUINTEL_S3_KMS_KEY_ID:-}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-}
+      DOCUINTEL_AUTH_SECRET: ${DOCUINTEL_AUTH_SECRET:-}
+      DOCUINTEL_COOKIE_SECURE: ${DOCUINTEL_COOKIE_SECURE:-false}
+      DOCUINTEL_REQUIRE_EMAIL_VERIFICATION: ${DOCUINTEL_REQUIRE_EMAIL_VERIFICATION:-false}
+      DOCUINTEL_PUBLIC_BASE_URL: ${DOCUINTEL_PUBLIC_BASE_URL:-http://127.0.0.1:8000}
+      DOCUINTEL_SMTP_HOST: ${DOCUINTEL_SMTP_HOST:-}
+      DOCUINTEL_SMTP_PORT: ${DOCUINTEL_SMTP_PORT:-587}
+      DOCUINTEL_SMTP_USER: ${DOCUINTEL_SMTP_USER:-}
+      DOCUINTEL_SMTP_PASSWORD: ${DOCUINTEL_SMTP_PASSWORD:-}
+      DOCUINTEL_SMTP_FROM: ${DOCUINTEL_SMTP_FROM:-}
+      DOCUINTEL_SMTP_STARTTLS: ${DOCUINTEL_SMTP_STARTTLS:-true}
+      DOCUINTEL_SMTP_USE_SSL: ${DOCUINTEL_SMTP_USE_SSL:-false}
+      DOCUINTEL_RATE_LIMIT_AUTH_REQUESTS: ${DOCUINTEL_RATE_LIMIT_AUTH_REQUESTS:-10}
+      DOCUINTEL_LOG_LEVEL: ${DOCUINTEL_LOG_LEVEL:-INFO}
+      DOCUINTEL_SENTRY_DSN: ${DOCUINTEL_SENTRY_DSN:-}
+      DOCUINTEL_SENTRY_ENVIRONMENT: ${DOCUINTEL_SENTRY_ENVIRONMENT:-development}
     volumes:
       - docuintel_data:/app/data
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2)"]
       interval: 10s
       timeout: 3s
       retries: 10
+    depends_on:
+      db:
+        condition: service_healthy
 
   worker:
     build: .
     command: ["python", "-m", "app.worker"]
     environment:
       DOCUINTEL_DATA_DIR: /app/data
-      DOCUINTEL_DATABASE_URL: sqlite:////app/data/docuintel.db
+      DOCUINTEL_DATABASE_URL: postgresql+psycopg://docuintel:${POSTGRES_PASSWORD:-docuintel_local_only}@db:5432/docuintel
+      DOCUINTEL_AUTO_CREATE_SCHEMA: "false"
       DOCUINTEL_WORKER_POLL_SECONDS: 1
       DOCUINTEL_OCR_ENABLED: "true"
+      DOCUINTEL_STORAGE_BACKEND: ${DOCUINTEL_STORAGE_BACKEND:-local}
+      DOCUINTEL_S3_BUCKET: ${DOCUINTEL_S3_BUCKET:-}
+      DOCUINTEL_S3_REGION: ${DOCUINTEL_S3_REGION:-}
+      DOCUINTEL_S3_ENDPOINT_URL: ${DOCUINTEL_S3_ENDPOINT_URL:-}
+      DOCUINTEL_S3_PREFIX: ${DOCUINTEL_S3_PREFIX:-docuintel}
+      DOCUINTEL_S3_SERVER_SIDE_ENCRYPTION: ${DOCUINTEL_S3_SERVER_SIDE_ENCRYPTION:-AES256}
+      DOCUINTEL_S3_KMS_KEY_ID: ${DOCUINTEL_S3_KMS_KEY_ID:-}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-}
+      DOCUINTEL_LOG_LEVEL: ${DOCUINTEL_LOG_LEVEL:-INFO}
+      DOCUINTEL_SENTRY_DSN: ${DOCUINTEL_SENTRY_DSN:-}
+      DOCUINTEL_SENTRY_ENVIRONMENT: ${DOCUINTEL_SENTRY_ENVIRONMENT:-development}
     volumes:
       - docuintel_data:/app/data
     depends_on:
       docuintel:
         condition: service_healthy
 
+  backup:
+    build: .
+    command: ["python", "-m", "app.backup_loop"]
+    environment:
+      DOCUINTEL_DATABASE_URL: postgresql+psycopg://docuintel:${POSTGRES_PASSWORD:-docuintel_local_only}@db:5432/docuintel
+      DOCUINTEL_BACKUP_DIR: /app/backups
+      DOCUINTEL_STORAGE_BACKEND: ${DOCUINTEL_STORAGE_BACKEND:-local}
+      DOCUINTEL_S3_BUCKET: ${DOCUINTEL_S3_BUCKET:-}
+      DOCUINTEL_S3_REGION: ${DOCUINTEL_S3_REGION:-}
+      DOCUINTEL_S3_ENDPOINT_URL: ${DOCUINTEL_S3_ENDPOINT_URL:-}
+      DOCUINTEL_S3_PREFIX: ${DOCUINTEL_S3_PREFIX:-docuintel}
+      DOCUINTEL_S3_SERVER_SIDE_ENCRYPTION: ${DOCUINTEL_S3_SERVER_SIDE_ENCRYPTION:-AES256}
+      DOCUINTEL_S3_KMS_KEY_ID: ${DOCUINTEL_S3_KMS_KEY_ID:-}
+      DOCUINTEL_BACKUP_RETENTION_DAYS: ${DOCUINTEL_BACKUP_RETENTION_DAYS:-14}
+      DOCUINTEL_BACKUP_INTERVAL_SECONDS: ${DOCUINTEL_BACKUP_INTERVAL_SECONDS:-86400}
+      DOCUINTEL_BACKUP_S3_BUCKET: ${DOCUINTEL_BACKUP_S3_BUCKET:-}
+      DOCUINTEL_BACKUP_S3_PREFIX: ${DOCUINTEL_BACKUP_S3_PREFIX:-docuintel-backups}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-}
+      DOCUINTEL_LOG_LEVEL: ${DOCUINTEL_LOG_LEVEL:-INFO}
+    volumes:
+      - docuintel_data:/app/data
+      - docuintel_backups:/app/backups
+    depends_on:
+      docuintel:
+        condition: service_healthy
+
 volumes:
+  postgres_data:
   docuintel_data:
+  docuintel_backups:

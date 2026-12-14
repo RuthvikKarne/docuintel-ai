@@ -2,24 +2,25 @@
 
 **Document intake and financial review for finance operations.** DocuIntel accepts PDF/JPEG/PNG files, extracts text, classifies common finance documents, validates invoice fields, detects exact duplicates, and gives a reviewer a simple queue to inspect and decide.
 
-> Current status: runnable portfolio MVP with authentication, organization-scoped access, durable processing, three-way reconciliation, and cited document search with extractive answers. Retrieval uses a lightweight hashed-token vector baseline, not a learned embedding model. This remains a local demo, not a production financial system. Do not upload confidential documents.
+> Current status: portfolio MVP with organization-scoped workflows, durable processing, audit history, PostgreSQL support, S3-compatible storage, cookie sessions, and synthetic CI scorecards. It is not a production-certified financial system. Do not upload confidential documents without completing your organization's security and privacy review.
 
 ## What works now
 
 - Multi-file upload with content signature, media type, and file-size validation.
 - SHA-256 duplicate detection scoped to the authenticated user's organization.
-- Local private file storage and SQLite metadata.
+- Local private storage and SQLite for development; PostgreSQL and S3-compatible storage adapters for deployment.
 - Durable SQL-backed processing jobs, a separate worker process, atomic job claims, bounded retries, and stale-lease recovery.
 - Native PDF text extraction; optional page OCR fallback when Tesseract is installed.
 - Lightweight deterministic classification, including an `unknown` result.
 - Schema-shaped invoice fields, missing-field findings, and Decimal-based subtotal/tax/total validation.
 - Review, correction, approval, and rejection endpoints plus a responsive review dashboard.
-- Organization registration, signed bearer login, password hashing, organization-scoped queries, and admin-created reviewer accounts.
+- Organization registration, scrypt password hashing, rate-limited login/registration, optional SMTP email verification, HttpOnly SameSite cookies for the browser, and bearer tokens for API clients.
+- Append-only application audit events for account, upload, processing, review, purchase-order, receipt, retry, and reconciliation actions. Organization admins can read their workspace audit log.
 - Organization-scoped purchase orders and delivery receipts, plus invoice-to-order-to-delivery reconciliation with evidence references and stored reports.
 - Exact SKU/description matching; fuzzy description similarity only raises a human-confirmation candidate. Every report requires human review and explicitly keeps payment authorization false.
 - Page-aware text chunks with tenant-filtered keyword plus signed feature-hash retrieval, reciprocal-rank fusion, source citations, and extractive answers that abstain without direct keyword evidence.
 - A SQL-backed exact count for invoices awaiting review; financial aggregations are not delegated to question answering.
-- OpenAPI docs, Docker setup, and an initial test suite.
+- OpenAPI docs, schema migrations, Docker Compose with PostgreSQL and daily database backups, optional Sentry error reporting, readiness checks, and Prometheus-format request metrics.
 
 ## Run locally
 
@@ -30,6 +31,7 @@ py -3.11 -m venv .venv
 .venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 Copy-Item .env.example .env
+python -m alembic upgrade head
 python -m uvicorn app.main:app --reload
 # In a second terminal:
 python -m app.worker
@@ -43,11 +45,11 @@ Run with Docker:
 docker compose up --build
 ```
 
-Uploaded files and the SQLite database are stored under `data/` (or the mounted Docker volume). Keep that directory private and back it up according to your needs.
+Direct local runs use SQLite and private files under `data/`. Docker Compose uses PostgreSQL, the local private file adapter, and creates daily database and document backups in the `docuintel_backups` volume. Configure an S3 bucket to use object storage and optional off-site backup uploads. Set production secrets in your secret manager; Compose's default PostgreSQL password is for local development only.
 
 ## Configuration
 
-Copy `.env.example` to `.env` and set `DOCUINTEL_DATA_DIR`, `DOCUINTEL_DATABASE_URL`, `DOCUINTEL_MAX_UPLOAD_MB`, `DOCUINTEL_OCR_ENABLED`, and `DOCUINTEL_WORKER_POLL_SECONDS`. Set `DOCUINTEL_AUTH_SECRET` to a long random value for deployments; local development generates a persistent secret in the private data directory if this value is empty.
+Copy `.env.example` to `.env`. Set `DOCUINTEL_AUTH_SECRET` to a long random value and `DOCUINTEL_COOKIE_SECURE=true` behind HTTPS. Set `DOCUINTEL_REQUIRE_EMAIL_VERIFICATION=true` only after SMTP host, sender, and credentials are configured. For S3-compatible storage, set `DOCUINTEL_STORAGE_BACKEND=s3`, bucket/region/endpoint, server-side encryption mode, and optional KMS key; provide credentials through the cloud SDK's normal credential chain. For optional Sentry reporting, configure `DOCUINTEL_SENTRY_DSN`; default PII collection is disabled. Rate limiting is per process, so a multi-worker deployment also needs a shared gateway or distributed limiter.
 
 ## API sketch
 
@@ -56,9 +58,15 @@ All application endpoints are under `/api/v1`. Register the first organization a
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/health` | Liveness check |
+| GET | `/ready` | Database and storage readiness |
+| GET | `/metrics` | Prometheus-format request counts and duration totals; restrict to trusted networks |
 | POST | `/api/v1/auth/register` | Create an organization and first admin account |
 | POST | `/api/v1/auth/login` | Log in and receive a 12-hour bearer token |
+| POST | `/api/v1/auth/verify-email` | Verify an email and activate an account when verification is enabled |
+| POST | `/api/v1/auth/resend-verification` | Request a generic verification resend response |
+| POST | `/api/v1/auth/logout` | Clear the browser session cookie |
 | GET | `/api/v1/auth/me` | Get the authenticated account and organization |
+| GET | `/api/v1/audit` | Read workspace audit history (admin only; `limit` and `offset`) |
 | POST | `/api/v1/users` | Admin creates a reviewer account in the same organization |
 | POST | `/api/v1/documents` | Upload documents (bearer token required) |
 | GET | `/api/v1/documents` | List current organization documents, optional `status` filter |
@@ -82,8 +90,8 @@ Errors use FastAPI's JSON `detail` response. Interactive request/response schema
 ```mermaid
 flowchart LR
   Browser --> API[FastAPI]
-  API --> DB[(SQLite metadata)]
-  API --> Files[Private local file store]
+  API --> DB[(SQLite or PostgreSQL)]
+  API --> Files[Private local or S3 storage]
   API --> DB
   Worker[Polling worker] --> DB
   Worker --> PDF[PyMuPDF text extraction]
@@ -96,26 +104,29 @@ flowchart LR
   Recon --> DB
 ```
 
-The MVP uses its relational database as a durable job queue: upload and job records commit together; worker claims are atomic; transient failures retry up to three times; expired worker leases are reclaimed. This avoids a separate broker and keeps the local stack small. SQLite is suitable for the single-worker demo; PostgreSQL is planned for higher concurrency. Reconciliation is deterministic and uses a small monetary tolerance; similarity only suggests candidates for a person to verify. Retrieval combines IDF-weighted keyword ranking and signed feature-hash token vectors with reciprocal-rank fusion. Feature hashing is lexical and collision-prone; it is not semantic embedding search. S3-compatible storage, learned embeddings, PostgreSQL full-text search/pgvector, cross-encoder reranking, and generated RAG answers remain planned.
+The database remains the durable job queue: upload and job rows commit together, claims are atomic, transient failures retry, and stale leases are reclaimed. SQLite suits local development; Docker Compose runs PostgreSQL. S3-compatible storage is configured with existing buckets and credentials. Reconciliation is deterministic and requires human review. Retrieval uses lexical ranking and signed feature-hash vectors; it is not semantic embedding search. PostgreSQL full-text search/pgvector, learned embeddings, cross-encoder reranking, generated RAG answers, and payment automation are not implemented.
 
 ## Evaluation and tests
 
-Run `python -m pytest` and `python evals/run_retrieval.py`. The retrieval script uses a small synthetic fixture (`synthetic-finance-retrieval-v1`) with five queries. The current run reports Precision@3 0.3333, Recall@3 1.0, MRR 1.0, and NDCG@3 1.0; these results describe only that fixture and are not a general quality claim. Tests also cover classification fallback, extraction and validation, password/token integrity, tenant isolation, review decisions, queue retries, and three-way reconciliation. No OCR or extraction accuracy benchmark is claimed.
+Run `python -m pytest`, `python -m evals.run_extraction`, `python -m evals.run_ocr`, and `python evals/run_retrieval.py`. GitHub Actions runs these checks on pushes and pull requests. The versioned fixtures are synthetic regression checks, not evidence of production accuracy. OCR evaluation skips when Tesseract is unavailable. The retrieval fixture currently has five queries; its scores describe only that fixture.
 
 ## Security and limitations
 
 - Passwords use scrypt hashing; bearer tokens are HMAC signed, expire after 12 hours, and are checked against active user records. The first account registered for an organization becomes its administrator. Tenant scope comes from that authenticated account, not caller-supplied headers.
-- Registration is open and has no rate limiter or email verification yet. Use a strong unique password, configure `DOCUINTEL_AUTH_SECRET`, and do not expose this demo publicly for production use.
-- The browser stores the short-lived token in per-tab `sessionStorage`. Production should consider HttpOnly secure cookies and CSRF protections if changing the token transport.
-- The worker polls SQLite and processes one job at a time in Docker Compose. This is durable for the demo but will not provide high throughput or multi-host coordination; PostgreSQL and worker concurrency need load testing.
+- Email verification is optional and requires SMTP. The in-memory rate limiter is per process and is not sufficient on its own for a horizontally scaled service.
+- Browser sessions use HttpOnly SameSite cookies and same-origin checks; configure Secure cookies and trusted proxy headers behind HTTPS. API clients may continue using bearer tokens.
+- Audit events are append-only through the application API, but a database owner can still alter them. Production audit integrity requires restrictive database roles and protected off-site retention.
+- Compose backups run daily and keep a local retention window. Treat backup volumes as sensitive; enable storage encryption and off-site copies, then rehearse restores. S3 backups require an existing bucket and credentials.
+- OCR depends on Tesseract and language packs. Extraction is a regex baseline and may miss varied layouts. Synthetic quality scores do not predict performance on real invoices.
+- PostgreSQL and storage adapters are implemented, but concurrency, restore behavior, S3 permissions, cloud networking, and deployment security still need environment-specific load and security review.
 - OCR depends on local Tesseract installation and language packs. Extraction is a regex baseline and may miss varied layouts. Missing information remains missing and is flagged.
 - Review history currently stores the latest reviewer and note on the document; a full immutable audit/correction history is future work.
 - No payments are initiated. Human review remains required.
 
 ## Roadmap
 
-1. **MVP foundation (current):** local intake, extraction, invoice checks, review UI, API, Docker, tests.
-2. **Advanced workflows:** evaluated hybrid retrieval with citations, duplicate/anomaly review signals, tested accounting tolerances and currency/rounding policy.
-3. **Hardening:** rate-limited invitations, PostgreSQL migrations, object storage, immutable audit history, CI, operational metrics, deployment and security review.
+1. **Current MVP:** intake, review, reconciliation, cited search, cookies, verification, audit, PostgreSQL/S3 adapters, migrations, backups, CI, and synthetic evaluation.
+2. **Next:** permission-aware invitations, retention/deletion controls, malware scanning, extraction confidence and real-world benchmark data, PostgreSQL search, and load/security testing.
+3. **Production rollout:** configure managed database/object storage/email/monitoring, secrets and TLS; complete privacy, recovery, and financial control reviews before onboarding real data.
 
 Suggested commit: `feat: build DocuIntel document intake MVP`

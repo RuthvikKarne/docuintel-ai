@@ -1,25 +1,35 @@
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 import hashlib
+import io
 import json
+import logging
 from pathlib import Path
+import threading
+import time
 import uuid
+from urllib.parse import quote
 
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.auth import create_access_token, get_current_user, hash_password, require_roles, verify_password, TOKEN_LIFETIME_SECONDS
+from app.audit import record_event
 from app.config import get_settings
 from app.db import Base, engine, get_db
+from app.email_verification import create_verification_token, send_verification_email
 from app.models import (
+    AuditEvent,
     DeliveryReceipt,
     DeliveryReceiptLineItem,
     Document,
     DocumentChunk,
+    EmailVerification,
     Organization,
     ProcessingJob,
     PurchaseOrder,
@@ -27,12 +37,14 @@ from app.models import (
     ReconciliationRun,
     User,
 )
+from app.observability import configure_error_reporting
 from app.processing import validate_invoice
 from app.reconciliation import reconcile
 from app.retrieval import extractive_answer, hybrid_rank
 from app.schemas import (
     CreateUserRequest,
     AskRequest,
+    EmailRequest,
     DeliveryReceiptCreate,
     DocumentOut,
     LoginRequest,
@@ -43,21 +55,69 @@ from app.schemas import (
     RegisterRequest,
     TokenOut,
     UserOut,
+    VerifyEmailRequest,
 )
+from app.rate_limit import enforce_auth_rate_limit
+from app.storage import get_storage
 
 ALLOWED = {"application/pdf": ".pdf", "image/jpeg": ".jpg", "image/png": ".png"}
+logger = logging.getLogger("docuintel.api")
+_request_metrics: Counter[tuple[str, str, int]] = Counter()
+_request_duration: Counter[tuple[str, str]] = Counter()
+_request_metric_lock = threading.Lock()
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     settings = get_settings()
+    app.state.settings = settings
+    configure_error_reporting(settings)
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
-    Base.metadata.create_all(bind=engine)
+    if settings.auto_create_schema:
+        Base.metadata.create_all(bind=engine)
+    if settings.storage_backend == "s3" and not settings.s3_bucket:
+        raise RuntimeError("DOCUINTEL_S3_BUCKET is required when DOCUINTEL_STORAGE_BACKEND=s3.")
     yield
 
 
 app = FastAPI(title="DocuIntel AI", version="0.1.0", description="Document ingestion, extraction, validation, and human review.", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
+
+
+@app.middleware("http")
+async def request_safety_and_metrics(request: Request, call_next):
+    started = time.perf_counter()
+    origin = request.headers.get("origin")
+    cookie_auth = request.cookies.get("docuintel_session") and not request.headers.get("authorization")
+    if cookie_auth and request.method not in {"GET", "HEAD", "OPTIONS"} and origin:
+        expected_origin = f"{request.url.scheme}://{request.url.netloc}"
+        if origin.rstrip("/") != expected_origin.rstrip("/"):
+            return Response("Cross-origin request rejected.", status_code=403)
+    response = await call_next(request)
+    route = request.scope.get("route")
+    route_name = getattr(route, "path", request.url.path)
+    duration = time.perf_counter() - started
+    with _request_metric_lock:
+        _request_metrics[(request.method, route_name, response.status_code)] += 1
+        _request_duration[(request.method, route_name)] += duration
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    return response
+
+
+def _set_session_cookie(response: Response, token: str) -> None:
+    settings = get_settings()
+    response.set_cookie(
+        "docuintel_session", token, max_age=TOKEN_LIFETIME_SECONDS,
+        httponly=True, secure=settings.cookie_secure, samesite="lax", path="/",
+    )
+
+
+def _audit_snapshot(document: Document) -> dict:
+    return {"status": document.status, "extracted_data": document.extracted_data,
+            "validation_issues": document.validation_issues, "reviewer": document.reviewer,
+            "review_note": document.review_note}
 
 
 def _as_out(doc: Document) -> dict:
@@ -79,6 +139,31 @@ def index():
 @app.get("/health")
 def health():
     return {"status": "ok", "service": "docuintel-api"}
+
+
+@app.get("/ready")
+def readiness():
+    try:
+        with engine.connect() as connection:
+            connection.exec_driver_sql("SELECT 1")
+        get_storage().check()
+    except Exception as exc:
+        logger.exception("Readiness database check failed")
+        raise HTTPException(503, "Database is unavailable.") from exc
+    return {"status": "ready", "database": "ok", "storage": get_settings().storage_backend}
+
+
+@app.get("/metrics", include_in_schema=False)
+def metrics():
+    lines = ["# TYPE docuintel_http_requests_total counter", "# TYPE docuintel_http_request_duration_seconds_total counter"]
+    with _request_metric_lock:
+        for (method, route, status), count in sorted(_request_metrics.items()):
+            safe_route = route.replace('"', "")
+            lines.append(f'docuintel_http_requests_total{{method="{method}",route="{safe_route}",status="{status}"}} {count}')
+        for (method, route), duration in sorted(_request_duration.items()):
+            safe_route = route.replace('"', "")
+            lines.append(f'docuintel_http_request_duration_seconds_total{{method="{method}",route="{safe_route}"}} {duration:.6f}')
+    return Response("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
 
 
 def _user_out(user: User, organization: Organization) -> dict:
@@ -131,31 +216,121 @@ def _run_out(run: ReconciliationRun) -> dict:
     }
 
 
-@app.post("/api/v1/auth/register", response_model=TokenOut, status_code=201)
-def register(payload: RegisterRequest, db: Session = Depends(get_db)):
+@app.post("/api/v1/auth/register", status_code=201)
+def register(payload: RegisterRequest, request: Request, response: Response, db: Session = Depends(get_db)):
     """Create an organization and its first administrator."""
+    enforce_auth_rate_limit(request)
+    settings = get_settings()
+    if settings.require_email_verification and (not settings.smtp_host or not settings.smtp_from):
+        raise HTTPException(503, "Email verification is enabled but SMTP is not configured.")
     if db.scalar(select(User.id).where(User.email == payload.email)):
         raise HTTPException(409, "An account with this email already exists.")
     organization = Organization(id=str(uuid.uuid4()), name=payload.organization_name.strip())
-    user = User(id=str(uuid.uuid4()), organization_id=organization.id, email=payload.email, password_hash=hash_password(payload.password), role="admin")
+    user = User(id=str(uuid.uuid4()), organization_id=organization.id, email=payload.email, password_hash=hash_password(payload.password), role="admin", active=not settings.require_email_verification)
     db.add_all([organization, user])
+    raw_token = None
+    if settings.require_email_verification:
+        db.query(EmailVerification).filter(EmailVerification.user_id == user.id,
+                                           EmailVerification.consumed_at.is_(None)).update({"consumed_at": datetime.now(timezone.utc)})
+        raw_token = create_verification_token()
+        db.add(EmailVerification(id=str(uuid.uuid4()), user_id=user.id,
+                                 token_hash=hashlib.sha256(raw_token.encode()).hexdigest(),
+                                 expires_at=datetime.now(timezone.utc) + timedelta(hours=24)))
+    record_event(db, organization.id, "organization.registered", "organization", organization.id, user.id,
+                 after={"name": organization.name, "owner_email": user.email})
     try:
+        if raw_token:
+            send_verification_email(settings, user.email, raw_token)
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(409, "An account with this email already exists.")
-    return _token_out(user, organization)
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Registration email delivery failed")
+        raise HTTPException(503, "Could not send the verification email. Check email settings and retry.") from exc
+    if raw_token:
+        return {"verification_required": True, "message": "Check your email for a verification link."}
+    result = _token_out(user, organization)
+    _set_session_cookie(response, result["access_token"])
+    return result
 
 
 @app.post("/api/v1/auth/login", response_model=TokenOut)
-def login(payload: LoginRequest, db: Session = Depends(get_db)):
+def login(payload: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)):
+    enforce_auth_rate_limit(request)
     user = db.scalar(select(User).where(User.email == payload.email, User.active.is_(True)))
+    if not user and get_settings().require_email_verification:
+        pending_user = db.scalar(select(User).where(User.email == payload.email, User.active.is_(False)))
+        pending = db.scalar(select(EmailVerification.id).where(
+            EmailVerification.user_id == pending_user.id,
+            EmailVerification.consumed_at.is_(None),
+            EmailVerification.expires_at > datetime.now(timezone.utc),
+        )) if pending_user else None
+        if pending:
+            raise HTTPException(403, "Verify your email before signing in.")
     if not user or not verify_password(payload.password, user.password_hash):
         raise HTTPException(401, "Invalid email or password.", headers={"WWW-Authenticate": "Bearer"})
     organization = db.get(Organization, user.organization_id)
     if not organization:
         raise HTTPException(401, "Account organization is unavailable.")
-    return _token_out(user, organization)
+    record_event(db, user.organization_id, "auth.login", "user", user.id, user.id)
+    db.commit()
+    result = _token_out(user, organization)
+    _set_session_cookie(response, result["access_token"])
+    return result
+
+
+@app.post("/api/v1/auth/verify-email", response_model=TokenOut)
+def verify_email(payload: VerifyEmailRequest, request: Request, response: Response, db: Session = Depends(get_db)):
+    enforce_auth_rate_limit(request)
+    digest = hashlib.sha256(payload.token.encode()).hexdigest()
+    verification = db.scalar(select(EmailVerification).where(EmailVerification.token_hash == digest, EmailVerification.consumed_at.is_(None)))
+    now = datetime.now(timezone.utc)
+    expires = verification.expires_at if verification else None
+    if expires and expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    if not verification or not expires or expires <= now:
+        raise HTTPException(400, "This verification link is invalid or expired.")
+    user = db.get(User, verification.user_id)
+    organization = db.get(Organization, user.organization_id) if user else None
+    if not user or not organization:
+        raise HTTPException(400, "This verification link is invalid or expired.")
+    user.active = True
+    verification.consumed_at = now
+    record_event(db, user.organization_id, "auth.email_verified", "user", user.id, user.id)
+    db.commit()
+    result = _token_out(user, organization)
+    _set_session_cookie(response, result["access_token"])
+    return result
+
+
+@app.post("/api/v1/auth/resend-verification")
+def resend_verification(payload: EmailRequest, request: Request, db: Session = Depends(get_db)):
+    enforce_auth_rate_limit(request)
+    settings = get_settings()
+    user = db.scalar(select(User).where(User.email == payload.email, User.active.is_(False)))
+    if user and settings.smtp_host and settings.smtp_from:
+        token = create_verification_token()
+        db.query(EmailVerification).filter(EmailVerification.user_id == user.id,
+                                           EmailVerification.consumed_at.is_(None)).update({"consumed_at": datetime.now(timezone.utc)})
+        db.add(EmailVerification(id=str(uuid.uuid4()), user_id=user.id,
+                                 token_hash=hashlib.sha256(token.encode()).hexdigest(),
+                                 expires_at=datetime.now(timezone.utc) + timedelta(hours=24)))
+        try:
+            send_verification_email(settings, user.email, token)
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("Verification resend failed")
+    return {"message": "If the account needs verification, a new email has been sent."}
+
+
+@app.post("/api/v1/auth/logout", status_code=204)
+def logout(response: Response):
+    response.delete_cookie("docuintel_session", path="/", httponly=True, secure=get_settings().cookie_secure, samesite="lax")
+    response.status_code = 204
+    return response
 
 
 @app.get("/api/v1/auth/me", response_model=UserOut)
@@ -166,19 +341,50 @@ def auth_me(user: User = Depends(get_current_user), db: Session = Depends(get_db
     return _user_out(user, organization)
 
 
+@app.get("/api/v1/audit")
+def list_audit_events(limit: int = 100, offset: int = 0, user: User = Depends(require_roles("admin")), db: Session = Depends(get_db)):
+    if limit < 1 or limit > 500 or offset < 0:
+        raise HTTPException(422, "Limit must be 1–500 and offset cannot be negative.")
+    rows = db.scalars(select(AuditEvent).where(AuditEvent.organization_id == user.organization_id)
+                      .order_by(AuditEvent.created_at.desc(), AuditEvent.id.desc()).offset(offset).limit(limit))
+    return [{"id": row.id, "actor_user_id": row.actor_user_id, "action": row.action,
+             "resource_type": row.resource_type, "resource_id": row.resource_id,
+             "before": json.loads(row.before_json) if row.before_json else None,
+             "after": json.loads(row.after_json) if row.after_json else None,
+             "details": json.loads(row.details_json) if row.details_json else None,
+             "created_at": row.created_at.isoformat()} for row in rows]
+
+
 @app.post("/api/v1/users", response_model=UserOut, status_code=201)
 def create_user(payload: CreateUserRequest, current_user: User = Depends(require_roles("admin")), db: Session = Depends(get_db)):
     if payload.role != "reviewer":
         raise HTTPException(422, "Organization administrators may create reviewer accounts only.")
     if db.scalar(select(User.id).where(User.email == payload.email)):
         raise HTTPException(409, "An account with this email already exists.")
-    user = User(id=str(uuid.uuid4()), organization_id=current_user.organization_id, email=payload.email, password_hash=hash_password(payload.password), role="reviewer")
+    settings = get_settings()
+    if settings.require_email_verification and (not settings.smtp_host or not settings.smtp_from):
+        raise HTTPException(503, "Email verification is enabled but SMTP is not configured.")
+    user = User(id=str(uuid.uuid4()), organization_id=current_user.organization_id, email=payload.email,
+                password_hash=hash_password(payload.password), role="reviewer", active=not settings.require_email_verification)
     db.add(user)
+    raw_token = None
+    if settings.require_email_verification:
+        raw_token = create_verification_token()
+        db.add(EmailVerification(id=str(uuid.uuid4()), user_id=user.id,
+                                 token_hash=hashlib.sha256(raw_token.encode()).hexdigest(),
+                                 expires_at=datetime.now(timezone.utc) + timedelta(hours=24)))
+    record_event(db, current_user.organization_id, "user.created", "user", user.id, current_user.id,
+                 after={"email": user.email, "role": user.role})
     try:
+        if raw_token:
+            send_verification_email(settings, user.email, raw_token)
         db.commit()
-    except IntegrityError:
+    except Exception as exc:
         db.rollback()
-        raise HTTPException(409, "An account with this email already exists.")
+        if isinstance(exc, IntegrityError):
+            raise HTTPException(409, "An account with this email already exists.") from exc
+        logger.exception("Reviewer verification email delivery failed")
+        raise HTTPException(503, "Could not send the reviewer verification email.") from exc
     organization = db.get(Organization, current_user.organization_id)
     return _user_out(user, organization)
 
@@ -203,16 +409,18 @@ async def upload_documents(files: list[UploadFile] = File(...), current_user: Us
             result.append(_as_out(duplicate))
             continue
         document_id = str(uuid.uuid4())
-        path = get_settings().upload_dir / f"{document_id}{suffix}"
-        path.write_bytes(payload)
-        doc = Document(id=document_id, organization_id=current_user.organization_id, filename=Path(upload.filename or "document").name[:255], media_type=media, checksum=checksum, storage_path=str(path), status="queued")
+        storage = get_storage()
+        location = storage.save(current_user.organization_id, document_id, suffix, payload)
+        doc = Document(id=document_id, organization_id=current_user.organization_id, filename=Path(upload.filename or "document").name[:255], media_type=media, checksum=checksum, storage_path=location, status="queued")
         job = ProcessingJob(id=str(uuid.uuid4()), document_id=document_id, status="queued")
         db.add_all([doc, job])
+        record_event(db, current_user.organization_id, "document.uploaded", "document", document_id, current_user.id,
+                     after={"filename": doc.filename, "media_type": media, "checksum": checksum, "bytes": len(payload)})
         try:
             db.commit()
         except Exception:
             db.rollback()
-            path.unlink(missing_ok=True)
+            storage.delete(location)
             raise
         db.refresh(doc)
         result.append(_as_out(doc))
@@ -243,6 +451,8 @@ def retry_document(document_id: str, current_user: User = Depends(require_roles(
     job.status, job.attempt_count, job.last_error, job.lease_expires_at = "queued", 0, None, None
     job.available_at = datetime.now(timezone.utc)
     document.status, document.error = "queued", None
+    record_event(db, current_user.organization_id, "document.retry_queued", "document", document.id, current_user.id,
+                 before={"status": "failed"}, after={"status": "queued"})
     db.commit()
     db.refresh(job)
     return _job_out(job)
@@ -271,6 +481,9 @@ def create_purchase_order(payload: PurchaseOrderCreate, current_user: User = Dep
             sku=line.sku, description=line.description, quantity=line.quantity,
             unit_price=line.unit_price, tax_amount=line.tax_amount,
         ) for index, line in enumerate(payload.line_items)])
+        record_event(db, current_user.organization_id, "purchase_order.created", "purchase_order", po.id, current_user.id,
+                     after={"order_number": po.order_number, "supplier_name": po.supplier_name, "currency": po.currency,
+                            "line_count": len(payload.line_items)})
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -306,6 +519,9 @@ def create_delivery_receipt(payload: DeliveryReceiptCreate, current_user: User =
             id=str(uuid.uuid4()), delivery_receipt_id=receipt.id, line_number=index + 1,
             sku=line.sku, description=line.description, quantity=line.quantity,
         ) for index, line in enumerate(payload.line_items)])
+        record_event(db, current_user.organization_id, "delivery_receipt.created", "delivery_receipt", receipt.id, current_user.id,
+                     after={"receipt_number": receipt.receipt_number, "po_reference": receipt.po_reference,
+                            "supplier_name": receipt.supplier_name, "line_count": len(payload.line_items)})
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -380,6 +596,10 @@ def create_reconciliation(payload: ReconcileRequest, current_user: User = Depend
         created_by_user_id=current_user.id, report_json=json.dumps(report),
     )
     db.add(run)
+    record_event(db, current_user.organization_id, "reconciliation.completed", "reconciliation", run.id, current_user.id,
+                 after={"invoice_document_id": invoice_doc.id, "purchase_order_id": run.purchase_order_id,
+                        "delivery_receipt_id": run.delivery_receipt_id,
+                        "severity": report.get("severity"), "payment_authorized": False})
     try:
         db.commit()
     except Exception:
@@ -473,9 +693,15 @@ def get_document(document_id: str, current_user: User = Depends(get_current_user
 @app.get("/api/v1/documents/{document_id}/file")
 def get_document_file(document_id: str, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     doc = db.scalar(select(Document).where(Document.id == document_id, Document.organization_id == current_user.organization_id))
-    if not doc or not Path(doc.storage_path).is_file():
+    if not doc:
         raise HTTPException(404, "Document not found.")
-    return FileResponse(doc.storage_path, media_type=doc.media_type, filename=doc.filename)
+    try:
+        payload = get_storage().read(doc.storage_path)
+    except Exception as exc:
+        logger.exception("Stored document could not be read: %s", doc.id)
+        raise HTTPException(404, "Document file is unavailable.") from exc
+    return StreamingResponse(io.BytesIO(payload), media_type=doc.media_type,
+                             headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(doc.filename)}"})
 
 
 @app.post("/api/v1/documents/{document_id}/review", response_model=DocumentOut)
@@ -483,6 +709,7 @@ def review_document(document_id: str, payload: dict, current_user: User = Depend
     doc = db.scalar(select(Document).where(Document.id == document_id, Document.organization_id == current_user.organization_id))
     if not doc:
         raise HTTPException(404, "Document not found.")
+    before = _audit_snapshot(doc)
     action = payload.get("action")
     if action not in {"approve", "reject", "request_information", "correct"}:
         raise HTTPException(422, "Action must be approve, reject, request_information, or correct.")
@@ -498,6 +725,8 @@ def review_document(document_id: str, payload: dict, current_user: User = Depend
     doc.reviewer = current_user.email[:200]
     doc.status = {"approve": "approved", "reject": "rejected", "request_information": "validation_required", "correct": "under_review"}[action]
     doc.updated_at = datetime.now(timezone.utc)
+    record_event(db, current_user.organization_id, f"document.review.{action}", "document", doc.id, current_user.id,
+                 before=before, after=_audit_snapshot(doc), details={"note": doc.review_note})
     db.commit()
     db.refresh(doc)
     return _as_out(doc)

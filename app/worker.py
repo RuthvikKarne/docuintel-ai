@@ -7,10 +7,14 @@ import time
 
 from sqlalchemy import and_, or_, select, update
 
+from app.audit import record_event
+from app.config import get_settings
 from app.db import Base, SessionLocal, engine
 from app.models import Document, DocumentChunk, ProcessingJob
+from app.observability import configure_error_reporting, report_exception
 from app.processing import classify, extract_image, extract_invoice, extract_pdf, validate_invoice
 from app.retrieval import make_chunks
+from app.storage import get_storage
 
 logger = logging.getLogger("docuintel.worker")
 LEASE_MINUTES = 15
@@ -70,11 +74,11 @@ def _claim_next_job() -> str | None:
         db.close()
 
 
-def _extract_document(document: Document, db) -> None:
+def _extract_document(document: Document, db, file_path: str) -> None:
     if document.media_type == "application/pdf":
-        text, pages = extract_pdf(document.storage_path)
+        text, pages = extract_pdf(file_path)
     else:
-        text, pages = extract_image(document.storage_path)
+        text, pages = extract_image(file_path)
     kind = classify(text)
     data = extract_invoice(text) if kind == "invoice" else {}
     existing = set()
@@ -121,9 +125,14 @@ def process_job(job_id: str) -> str:
             db.commit()
             return "failed"
         try:
-            _extract_document(document, db)
+            before_status = document.status
+            with get_storage().materialize(document.storage_path) as file_path:
+                _extract_document(document, db, str(file_path))
             job.status, job.last_error, job.lease_expires_at = "completed", None, None
             job.updated_at = _now()
+            record_event(db, document.organization_id, "document.processing.completed", "document", document.id,
+                         before={"status": before_status}, after={"status": document.status,
+                         "document_type": document.document_type, "page_count": document.page_count})
             db.commit()
             return "completed"
         except Exception as exc:
@@ -144,8 +153,14 @@ def process_job(job_id: str) -> str:
                 job.status, job.available_at = "queued", _now() + timedelta(seconds=delay)
                 if document:
                     document.status, document.error = "queued", None
+            if document:
+                record_event(db, document.organization_id, "document.processing.failed" if job.status == "failed" else "document.processing.retry_scheduled",
+                             "document", document.id, before={"status": "processing"},
+                             after={"status": document.status}, details={"attempt": job.attempt_count,
+                             "error": job.last_error[:500]})
             db.commit()
             logger.exception("Document processing job %s failed on attempt %s", job_id, job.attempt_count)
+            report_exception(exc)
             return job.status
     finally:
         db.close()
@@ -160,7 +175,10 @@ def process_next_job() -> str | None:
 
 
 def run_forever(poll_seconds: float = 1.0) -> None:
-    Base.metadata.create_all(bind=engine)
+    settings = get_settings()
+    configure_error_reporting(settings)
+    if settings.auto_create_schema:
+        Base.metadata.create_all(bind=engine)
     logger.info("DocuIntel database worker started; poll interval %.1fs", poll_seconds)
     while True:
         try:
@@ -170,8 +188,9 @@ def run_forever(poll_seconds: float = 1.0) -> None:
         except KeyboardInterrupt:
             logger.info("DocuIntel database worker stopped")
             return
-        except Exception:
+        except Exception as exc:
             logger.exception("Worker loop failed; will retry")
+            report_exception(exc)
             time.sleep(max(poll_seconds, 1.0))
 
 

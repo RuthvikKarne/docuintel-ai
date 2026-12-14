@@ -1,0 +1,44 @@
+{
+  "dataset": "synthetic-invoice-extraction-v1",
+  "seed": 20261214,
+  "note": "Hand-authored synthetic fixtures for regression checks; not representative of real-world OCR accuracy.",
+  "cases": [
+    {
+      "id": "simple-us-001",
+      "text": "INVOICE\nSupplier: Northwind Parts\nInvoice No: NW-1001\nInvoice Date: 2026-04-12\nCurrency: USD\nSubtotal: 125.00\nTax: 10.00\nTotal: 135.00",
+      "document_type": "invoice",
+      "expected": {"invoice_number": "NW-1001", "invoice_date": "2026-04-12", "supplier_name": "Northwind Parts", "currency": "USD", "subtotal": "125.00", "tax_amount": "10.00", "total_amount": "135.00"}
+    },
+    {
+      "id": "india-gst-002",
+      "text": "TAX INVOICE\nVendor: Kaveri Office Supply\nInvoice No: KOS/7781\nDate: 12/04/2026\nGSTIN: 29ABCDE1234F1Z5\nINR\nSub Total: 2,500.00\nGST: 450.00\nGrand Total: 2,950.00",
+      "document_type": "invoice",
+      "expected": {"invoice_number": "KOS/7781", "invoice_date": "12/04/2026", "supplier_name": "Kaveri Office Supply", "supplier_tax_id": "29ABCDE1234F1Z5", "currency": "INR", "subtotal": "2500.00", "tax_amount": "450.00", "total_amount": "2950.00"}
+    },
+    {
+      "id": "minimal-003",
+      "text": "Invoice\nSupplier: Cedar Labs\nInvoice Number: CL-44\nInvoice Date: 2026/05/02\nUSD\nAmount Due: 84.25",
+      "document_type": "invoice",
+      "expected": {"invoice_number": "CL-44", "invoice_date": "2026/05/02", "supplier_name": "Cedar Labs", "currency": "USD", "total_amount": "84.25"}
+    },
+    {
+      "id": "missing-fields-004",
+      "text": "INVOICE\nSupplier: Blue Harbor Services\nInvoice No: BH-19\nAmount Due: 1,200.00 USD",
+      "document_type": "invoice",
+      "expected": {"invoice_number": "BH-19", "supplier_name": "Blue Harbor Services", "currency": "USD", "total_amount": "1200.00"},
+      "missing_fields": ["invoice_date"]
+    },
+    {
+      "id": "not-invoice-005",
+      "text": "PURCHASE ORDER\nSupplier: Northwind Parts\nPO Number: PO-92",
+      "document_type": "purchase_order",
+      "expected": {}
+    },
+    {
+      "id": "receipt-006",
+      "text": "DELIVERY RECEIPT\nDelivered to: Main warehouse\nSupplier: Kaveri Office Supply",
+      "document_type": "delivery_receipt",
+      "expected": {}
+    }
+  ]
+}

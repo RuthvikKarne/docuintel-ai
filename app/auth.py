@@ -7,7 +7,7 @@ import secrets
 import time
 import uuid
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -66,10 +66,11 @@ def _token_user_id(token: str) -> str | None:
         return None
 
 
-def get_current_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer), db: Session = Depends(get_db)) -> User:
-    if not credentials or credentials.scheme.lower() != "bearer":
+def get_current_user(request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearer), db: Session = Depends(get_db)) -> User:
+    token = credentials.credentials if credentials and credentials.scheme.lower() == "bearer" else request.cookies.get("docuintel_session")
+    if not token:
         raise HTTPException(401, "Authentication required.", headers={"WWW-Authenticate": "Bearer"})
-    user_id = _token_user_id(credentials.credentials)
+    user_id = _token_user_id(token)
     user = db.scalar(select(User).where(User.id == user_id, User.active.is_(True))) if user_id else None
     if not user:
         raise HTTPException(401, "Invalid or expired access token.", headers={"WWW-Authenticate": "Bearer"})
